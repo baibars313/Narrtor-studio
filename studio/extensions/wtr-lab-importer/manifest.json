@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "WTR-Lab → Narrator Studio",
+  "version": "2.0.0",
+  "description": "Click Next on WTR-Lab, read chapter text, import to Studio with cleanup.",
+  "permissions": ["storage", "activeTab", "scripting", "tabs"],
+  "host_permissions": [
+    "https://wtr-lab.com/*",
+    "https://www.wtr-lab.com/*",
+    "http://127.0.0.1:8010/*",
+    "http://localhost:8010/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "WTR → Studio",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://wtr-lab.com/*", "https://www.wtr-lab.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

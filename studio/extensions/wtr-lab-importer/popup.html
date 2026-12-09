@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>WTR → Studio</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header>
+      <strong>WTR → Studio</strong>
+      <span id="badge" class="badge">…</span>
+    </header>
+
+    <label>Studio book
+      <select id="book"></select>
+    </label>
+
+    <div class="row">
+      <label>From ch<input id="from" type="number" min="1" value="1" /></label>
+      <label>Count (max 100)<input id="count" type="number" min="1" max="100" value="100" /></label>
+    </div>
+    <div class="row">
+      <label>Delay min s<input id="dmin" type="number" min="1" value="10" /></label>
+      <label>Delay max s<input id="dmax" type="number" min="1" value="20" /></label>
+    </div>
+
+    <label class="check"><input id="queue" type="checkbox" /> Also queue TTS after import</label>
+    <div class="clean">Cleanup: <b>ON</b> · Mode: <b>click Next + read page</b></div>
+    <div id="meta" class="meta">Detecting tab…</div>
+
+    <div class="actions">
+      <button id="start" type="button" disabled>Start</button>
+      <button id="stop" type="button" disabled>Stop</button>
+      <button id="kick" type="button" class="ghost">Resume</button>
+      <button id="clear" type="button" class="ghost">Clear</button>
+    </div>
+
+    <section id="stats" class="stats hidden">
+      <div class="bar-wrap"><div id="bar" class="bar"></div></div>
+      <div class="stat-grid">
+        <div><span class="k">Status</span><span id="st-status" class="v">–</span></div>
+        <div><span class="k">Progress</span><span id="st-prog" class="v">–</span></div>
+        <div><span class="k">Sent ✓</span><span id="st-sent" class="v ok">0</span></div>
+        <div><span class="k">Failed ✗</span><span id="st-fail" class="v err">0</span></div>
+        <div><span class="k">Left</span><span id="st-left" class="v">0</span></div>
+        <div><span class="k">Phase</span><span id="st-phase" class="v">–</span></div>
+      </div>
+      <div class="now">
+        <div><span class="k">Current</span> <span id="st-cur">–</span></div>
+        <div><span class="k">Next →</span> <span id="st-next" class="next">–</span></div>
+        <div id="st-wait" class="wait"></div>
+      </div>
+      <div id="st-msg" class="msg"></div>
+
+      <div class="lists">
+        <div>
+          <h4>Sent to Studio</h4>
+          <div id="list-sent" class="list"></div>
+        </div>
+        <div>
+          <h4>Not sent / failed</h4>
+          <div id="list-fail" class="list"></div>
+        </div>
+      </div>
+      <div>
+        <h4>Up next</h4>
+        <div id="list-next" class="list next-list"></div>
+      </div>
+    </section>
+
+    <div id="log" class="log"></div>
+
+    <script src="wtr.js"></script>
+    <script src="popup.js"></script>
+  </body>
+</html>

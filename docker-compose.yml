@@ -1,0 +1,19 @@
+services:
+  studio:
+    build: { context: ., dockerfile: studio/Dockerfile }
+    image: narrator-studio
+    ports: ["127.0.0.1:8010:8010"]          # remove "127.0.0.1:" to expose on your network
+    volumes:
+      - ./Qwen3-TTS-12Hz-1.7B-CustomVoice:/models/Qwen3-TTS-12Hz-1.7B-CustomVoice:ro
+      - ./studio/data:/data
+    env_file:                               # DEEPSEEK_API_KEY, STUDIO_BATCH_SIZE, ... (see studio/README.md)
+      - path: studio/.env
+        required: false
+    environment:
+      STUDIO_PASSWORD: ${STUDIO_PASSWORD:-} # set to require a login
+      STUDIO_PUBLIC_URL: ${STUDIO_PUBLIC_URL:-http://localhost:8010}
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: 1, capabilities: [gpu] }]
+    restart: unless-stopped
