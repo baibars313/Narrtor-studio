@@ -63,7 +63,8 @@ except Exception:
 g = d.get("gpu") or {}
 cur = d.get("current")
 c = d.get("counts", {})
-print(f"  model: {d['engine']}, batch {d['batch_size']}, GPU {g.get('used_gb', '?')}/{g.get('total_gb', '?')} GB")
+mode = f"continuous stream, {d['batch_size']} slots" if d.get('stream') else f"batch {d['batch_size']}"
+print(f"  model: {d['engine']}, {mode}, GPU {g.get('used_gb', '?')}/{g.get('total_gb', '?')} GB")
 print(f"  now: generating {cur['title']} ({cur['seg_done']}/{cur['seg_total']})" if cur else "  now: idle")
 print(f"  chapters: {c.get('queued', 0)} queued, {c.get('done', 0)} done" + (" (queue paused)" if d.get("queue_paused") else ""))
 EOF

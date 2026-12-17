@@ -1,7 +1,9 @@
 """
 Background workers. Each runs in its own thread so the GPU never waits on ffmpeg or the network:
 
-  GPU worker    : queued chapters -> segments (reading order, batched) -> live-playable segment files
+  GPU worker    : queued chapters -> segments -> one continuous stream of sentences across chapters
+                  (every GPU slot always busy) -> live-playable segment files
+  post worker   : delivery check, trimming and saving of each finished sentence (CPU), next to the GPU
   media worker  : mastering (loudness, tempo, mp3) and video rendering (ffmpeg, CPU)
   upload worker : YouTube uploads (network)
   cleanup pool  : DeepSeek text cleanup, runs ahead of the GPU so it never waits on the network
@@ -12,15 +14,19 @@ from __future__ import annotations
 import hashlib
 import zlib
 import json
+import re
 import logging
+import queue
 import threading
 import time
 import traceback
+from collections import deque
 
 import numpy as np
 import torch
 
 from .cleanup import Cleaner, CleanupError
+from .engine import Job
 from .ytmeta import Writer, research
 from .media import analyze, check_media, make_thumbnail, take_score, make_title_card, master, render_video, write_segment
 from .textsplit import split_text
@@ -34,6 +40,29 @@ def text_hash(ch: dict) -> str:
     return hashlib.sha1(key.encode()).hexdigest()
 
 
+
+def _norm(t: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", t.lower())
+
+
+def part_starts(marks: list, segs: list) -> list[int]:
+    """Index of the segment where each part of a merged chapter begins, searched in order.
+    A part begins with its heading, as written ("Chapter 440: Title") or as the spoken title segment
+    ("Chapter 440. Title."); the chapter number decides. Falls back to the char offset."""
+    chars, c = [], 0
+    for sg in segs:
+        chars.append(c); c += len(sg["text"]) + 2
+    out, lo = [], 0
+    for m in marks:
+        num = re.match(r"\s*chapter\s*(\d+)", m["title"], re.I)
+        pat = re.compile(rf"\s*chapter\s*0*{num.group(1)}(?!\d)", re.I) if num else None
+        head = _norm(m["title"])[:24]
+        i = next((k for k in range(lo, len(segs)) if (pat.match(segs[k]["text"]) if pat else _norm(segs[k]["text"]).startswith(head))), None)
+        if i is None:
+            i = max(lo, max([k for k, cc in enumerate(chars) if cc <= m.get("char", 0)] or [0]))
+        out.append(i); lo = i + 1 if i + 1 < len(segs) else i
+    return out
+
 class Workers:
     def __init__(self, store, engine, youtube):
         self.store, self.engine, self.yt = store, engine, youtube
@@ -46,9 +75,21 @@ class Workers:
         self.clean_wake = threading.Event()
         self._claim = threading.Lock()
         self._qc_ref: dict = {}
+        # ---- stream session (continuous batching across chapters)
+        self._sl = threading.RLock()
+        self._feed: list = []          # chapters being fed to the GPU, oldest first
+        self._flight: dict = {}        # (chapter id, idx) -> Job the engine has taken and we have not saved yet
+        self._redo: deque = deque()    # sentences to generate again first (did not finish / sounded off)
+        self._hold: dict = {}          # (chapter id, idx) -> (wav, score, why): first take, waiting for its retake
+        self._acct: dict = {}          # chapter id -> running totals between flushes to the database
+        self._post_q: queue.Queue = queue.Queue()
+        self._ctl = (0.0, "run")
+        self._replan = [0.0, False]    # next backlog check, restart the pass at full size
 
     def start(self):
-        loops = [(self._gpu_loop, "gpu"), (self._media_loop, "media"), (self._upload_loop, "upload")]
+        loops = [(self._gpu_loop, "gpu"), (self._media_loop, "media"), (self._render_loop, "render"), (self._upload_loop, "upload")]
+        if getattr(self.engine, "stream_mode", False):
+            loops.append((self._post_loop, "post"))
         loops += [(self._clean_loop, f"clean{i}") for i in range(2)]
         for fn, name in loops:
             threading.Thread(target=fn, name=f"studio-{name}", daemon=True).start()
@@ -70,14 +111,10 @@ class Workers:
         segs = self.store.q("SELECT text, duration FROM segments WHERE chapter_id=? ORDER BY idx", (ch["id"],))
         if not segs:
             return marks
-        starts, chars, t, c = [], [], 0.0, 0
+        starts, t = [], 0.0
         for sg in segs:
-            starts.append(t); chars.append(c)
-            t += sg["duration"] or 0; c += len(sg["text"]) + 1
-        for m in marks:
-            i = next((k for k, sg in enumerate(segs) if sg["text"].lstrip().startswith(m["title"][:40])), None)
-            if i is None:
-                i = max([k for k, cc in enumerate(chars) if cc <= m.get("char", 0)] or [0])
+            starts.append(t); t += sg["duration"] or 0
+        for m, i in zip(marks, part_starts(marks, segs)):
             m["start"] = starts[i]
         return marks
 
@@ -180,13 +217,323 @@ class Workers:
             try:
                 if self.store.get_setting("queue_paused"):
                     self.wake.wait(2); self.wake.clear(); continue
+                if self.engine.stream_mode:
+                    if not self._session():
+                        self.wake.wait(2); self.wake.clear()
+                    continue
                 ch = self.store.q("SELECT * FROM chapters WHERE status='queued' AND clean_status NOT IN ('pending','running') ORDER BY queue_order, created_at LIMIT 1", one=True)
                 if not ch:
                     self.wake.wait(2); self.wake.clear(); continue
                 self._generate(ch)
             except Exception:
                 log.exception("gpu loop error")
+                try:
+                    self._session_end(error=True)
+                except Exception:
+                    log.exception("session cleanup failed")
                 time.sleep(2)
+
+    # ------------------------------------------------------------ stream session
+    NEXT_CHAPTER = ("SELECT * FROM chapters WHERE status='queued' AND clean_status NOT IN ('pending','running') "
+                    "ORDER BY queue_order, created_at LIMIT 1")
+
+    def _session(self) -> bool:
+        """
+        One continuous pass over everything that is queued: sentences are fed to the GPU in reading order,
+        chapter after chapter, so every slot stays busy; a finished chapter goes straight to mastering while
+        the next ones are already being spoken. Returns False when there was nothing to do.
+        """
+        s = self.store
+        if not s.q(self.NEXT_CHAPTER, one=True):
+            return False
+        chunk = s.q("SELECT MAX(chunk_chars) n FROM chapters WHERE status='queued'", one=True)["n"] or 280
+        self._ctl = (0.0, "run")
+        self._replan = [time.time() + 5, False]
+        t0 = time.time()
+        try:
+            tot = self.engine.stream(self._take, lambda job, wav, info: self._post_q.put((job, wav, info)),
+                                     self._exhausted, self._control, self._giveback, max_chars=int(chunk * 1.05),
+                                     expect=self._backlog())
+        finally:
+            self._session_end()
+        if tot.rows:
+            audio = tot.row_frames / 12.5
+            log.info("session: %d sentences, %.1f min of audio in %.0fs (%.1fx realtime, %d slots)",
+                     tot.rows, audio / 60, time.time() - t0, audio / max(1e-6, time.time() - t0), tot.B)
+        return True
+
+    def _backlog(self) -> int:
+        """About how many sentences are waiting to be spoken."""
+        r = self.store.q("SELECT COALESCE(SUM(CASE WHEN seg_total > 0 THEN MAX(seg_total - seg_done, 0) ELSE LENGTH(text) / 150 + 1 END), 0) n "
+                         "FROM chapters WHERE status IN ('queued', 'generating')", one=True)
+        return int(r["n"])
+
+    def _session_end(self, error: bool = False):
+        """Leave nothing half-claimed: save what is finished, put unfinished chapters back in line."""
+        s = self.store
+        self._post_q.join()   # every finished take is saved before we look at what is left
+        with self._sl:
+            feeds, self._feed = self._feed, []
+            self._flight.clear(); self._redo.clear(); self._hold.clear()
+        for f in feeds:
+            row = s.q("SELECT status FROM chapters WHERE id=?", (f["id"],), one=True)
+            self._flush(f["id"], final=True)
+            if row and row["status"] == "generating":
+                pending = s.q("SELECT COUNT(*) n FROM segments WHERE chapter_id=? AND status='pending'", (f["id"],), one=True)["n"]
+                if pending == 0:
+                    self._finish_chapter(f["id"])
+                else:
+                    s.update("chapters", f["id"], status="queued")  # paused queue / stop: stays first in line
+        with self._sl:
+            rest = list(self._acct)
+        for cid in rest:   # chapters paused / stopped during the pass: count the takes saved after that
+            self._flush(cid, final=True)
+        with self._sl:
+            self._acct.clear()
+        if self.engine.talker is not None:
+            self.engine.talker.clear()   # give the slot memory back while idle (re-made in ~0.3 s)
+        self._idle()
+
+    def _open_next(self):
+        """Start feeding the next queued chapter. Called with self._sl held."""
+        s = self.store
+        while True:
+            ch = s.q(self.NEXT_CHAPTER, one=True)
+            if not ch:
+                return None
+            cid = ch["id"]
+            if ch["built_hash"] != text_hash(ch) or ch["seg_total"] == 0:
+                if not self.build_segments(ch):
+                    s.update("chapters", cid, status="failed", error="Nothing speakable in the text")
+                    continue
+            s.update("chapters", cid, status="generating", error=None, pause_requested=0, cancel_requested=0,
+                     started_at=time.time(), finished_at=None)
+            s.event("info", "generate", f"Started generating “{ch['title']}”", chapter_id=cid)
+            f = {"id": cid, "title": ch["title"], "cursor": -1, "dry": False, "t0": time.time(), "speaker": ch["speaker"],
+                 "language": ch["language"], "instruct": ch["instruct"] or "", "temperature": ch["temperature"]}
+            self._feed.append(f)
+            self._acct[cid] = {"audio": 0.0, "gen": 0.0, "n": 0, "t": 0.0, "t_run": time.time(), "run": [0, 0.0, 0.0],
+                               "notes": [], "unfinished": 0}
+            if not s.q("SELECT 1 FROM segments WHERE chapter_id=? AND status='pending' LIMIT 1", (cid,), one=True):
+                self._finish_chapter(cid)   # everything was already spoken
+                continue
+            return f
+
+    def _take(self, n: int):
+        """Next sentences for the GPU: retakes first, then reading order, opening the next chapter as needed."""
+        s, out = self.store, []
+        with self._sl:
+            while self._redo and len(out) < n:
+                out.append(self._redo.popleft())
+            for _ in range(64):
+                if len(out) >= n:
+                    break
+                f = next((x for x in self._feed if not x["dry"]), None) or self._open_next()
+                if f is None:
+                    break
+                mine = sum(1 for k in self._flight if k[0] == f["id"])
+                rows = s.q("SELECT idx, text FROM segments WHERE chapter_id=? AND status='pending' AND idx>? ORDER BY idx LIMIT ?",
+                           (f["id"], f["cursor"], n - len(out) + mine))
+                rows = [r for r in rows if (f["id"], r["idx"]) not in self._flight][: n - len(out)]
+                if not rows:
+                    f["dry"] = True
+                    continue
+                for r in rows:
+                    job = Job((f["id"], r["idx"]), r["text"], f["speaker"], f["language"], f["instruct"], f["temperature"])
+                    self._flight[job.key] = job
+                    out.append(job)
+                f["cursor"] = rows[-1]["idx"]
+            self._set_current()
+        return out
+
+    def _giveback(self, jobs):
+        """The engine did not run these after all (pause, stop, error): they can be taken again."""
+        with self._sl:
+            for job in jobs:
+                if job.tries or job.retake:
+                    self._redo.appendleft(job)
+                    continue
+                self._flight.pop(job.key, None)
+                f = next((x for x in self._feed if x["id"] == job.key[0]), None)
+                if f:
+                    f["cursor"] = min(f["cursor"], job.key[1] - 1)
+                    f["dry"] = False
+
+    def _exhausted(self) -> bool:
+        with self._sl:
+            if self._redo or self._flight:   # takes still being checked / saved may come back for a retake
+                return False
+        return not self.store.q(self.NEXT_CHAPTER, one=True)
+
+    def _control(self) -> str:
+        """Pause, stop and delete requests, polled by the engine a few times per second."""
+        now = time.time()
+        if now - self._ctl[0] < 0.4:
+            return self._ctl[1]
+        s, mode = self.store, "run"
+        if not self._replan[1] and self.engine.short and now >= self._replan[0]:
+            self._replan[0] = now + 5   # a pass sized for a small job: restart at full size when much more is queued
+            self._replan[1] = self._backlog() > 3 * max(8, self.engine.slots)
+        if s.get_setting("queue_paused") or self._replan[1]:
+            mode = "drain"
+        with self._sl:
+            feeds = list(self._feed)
+        for f in feeds:
+            row = s.q("SELECT status, title, seg_done, seg_total, pause_requested, cancel_requested FROM chapters WHERE id=?",
+                      (f["id"],), one=True)
+            if row is None or row["status"] != "generating":
+                self._drop_feed(f["id"])
+            elif row["cancel_requested"]:
+                self._flush(f["id"], final=True)
+                s.update("chapters", f["id"], status="cancelled", cancel_requested=0, finished_at=time.time())
+                s.event("warn", "generate", f"Stopped “{row['title']}”", chapter_id=f["id"])
+                self._drop_feed(f["id"])
+            elif row["pause_requested"]:
+                self._flush(f["id"], final=True)
+                s.update("chapters", f["id"], status="paused", pause_requested=0)
+                s.event("info", "generate", f"Paused “{row['title']}” at {row['seg_done']}/{row['seg_total']}", chapter_id=f["id"])
+                self._drop_feed(f["id"])
+        self._ctl = (now, mode)
+        return mode
+
+    def _drop_feed(self, cid):
+        """Stop feeding a chapter (paused, stopped, deleted, failed). Takes already on the GPU are still saved."""
+        with self._sl:
+            self._feed = [f for f in self._feed if f["id"] != cid]
+            for job in [j for j in self._redo if j.key[0] == cid]:
+                self._redo.remove(job)
+                self._flight.pop(job.key, None)
+            for k in [k for k in self._hold if k[0] == cid]:
+                self._hold.pop(k, None)
+            self._set_current()
+
+    def _set_current(self):
+        f = self._feed[0] if self._feed else None
+        self.current = f and {"chapter_id": f["id"], "title": f["title"], "started": f["t0"],
+                              "batch": sorted(k[1] for k in self._flight if k[0] == f["id"])[:64]}
+
+    def _post_loop(self):
+        while True:
+            job, wav, info = self._post_q.get()
+            try:
+                self._post(job, wav, info)
+            except Exception:
+                log.exception("saving a take failed")
+                with self._sl:
+                    self._flight.pop(job.key, None)
+            finally:
+                self._post_q.task_done()
+
+    def _post(self, job, wav, info):
+        """One finished take: delivery check (retake once if it sounds off), trim, save, chapter bookkeeping."""
+        s, sr = self.store, self.engine.sr
+        cid, idx = job.key
+        with self._sl:
+            acct = self._acct.get(cid)
+            feeding = any(f["id"] == cid for f in self._feed)
+        if acct:
+            acct["gen"] += info["seconds"]
+            acct["run"][2] += info["seconds"]
+        seg = s.q("SELECT pause_after, text FROM segments WHERE chapter_id=? AND idx=? AND status='pending'", (cid, idx), one=True)
+        if seg is None or seg["text"] != job.text or (info["error"] is None and wav is None):   # chapter deleted or its text rebuilt meanwhile
+            with self._sl:
+                self._flight.pop(job.key, None); self._hold.pop(job.key, None)
+            return
+        if info["error"]:
+            title = (s.q("SELECT title FROM chapters WHERE id=?", (cid,), one=True) or {}).get("title", "")
+            s.update("chapters", cid, status="failed", error=info["error"][:300], finished_at=time.time())
+            s.event("error", "generate", f"“{title}” failed: {info['error']}", chapter_id=cid)
+            with self._sl:
+                self._flight.pop(job.key, None)
+            self._drop_feed(cid)
+            return
+
+        def again():
+            job.tries += 1
+            with self._sl:
+                self._redo.append(job)   # stays in _flight: it is still ours
+
+        if info["unfinished"] and job.tries == 0:   # the model never stopped (rare): sample it once more
+            if not feeding:   # the chapter was paused / stopped meanwhile: leave it to do, do not keep a cut-off take
+                with self._sl:
+                    self._flight.pop(job.key, None)
+                return
+            if acct:
+                acct["unfinished"] += 1
+            return again()
+        stat = {**analyze(wav, sr), "chars": len(job.text)}
+        with self._sl:
+            held = self._hold.pop(job.key, None)
+        if held is None:
+            ref = self._reference(cid, [stat])
+            if ref and not job.retake and feeding:
+                sc, why = take_score(stat, ref, stat["chars"])
+                if sc > 0:   # whispered / shouted / rushed: take it again, keep the better one
+                    with self._sl:
+                        self._hold[job.key] = (wav, sc, why)
+                    job.retake = True
+                    return again()
+        else:
+            wav1, sc1, why = held
+            ref = self._reference(cid, [])
+            sc2 = take_score(stat, ref, stat["chars"])[0] if ref else 0.0
+            if sc2 < sc1:
+                if acct:
+                    acct["notes"].append(f"#{idx + 1} {', '.join(why)}")
+            else:
+                wav = wav1
+        dur = write_segment(s.segment_path(cid, idx), wav, sr, seg["pause_after"])
+        with s.lock:   # no change notice per sentence: the chapter row is refreshed (and announced) by _flush
+            s.db.execute("UPDATE segments SET status='done', duration=?, version=version+1 WHERE chapter_id=? AND idx=?",
+                         (dur, cid, idx))
+        with self._sl:
+            self._flight.pop(job.key, None)
+        if acct:
+            acct["audio"] += dur; acct["n"] += 1
+            acct["run"][0] += 1; acct["run"][1] += dur
+        self._flush(cid)
+        if not s.q("SELECT 1 FROM segments WHERE chapter_id=? AND status='pending' LIMIT 1", (cid,), one=True):
+            self._finish_chapter(cid)
+
+    def _flush(self, cid, final: bool = False):
+        """Chapter progress to the database, at most every 1.5 s (speed samples every 10 s)."""
+        s, now = self.store, time.time()
+        with self._sl:
+            a = self._acct.get(cid)
+        if a is None or (not final and now - a["t"] < 1.5):
+            return
+        row = s.q("SELECT gen_seconds FROM chapters WHERE id=?", (cid,), one=True)
+        if row is None:
+            return
+        agg = s.q("SELECT COUNT(*) n, COALESCE(SUM(duration),0) a FROM segments WHERE chapter_id=? AND status='done'", (cid,), one=True)
+        s.update("chapters", cid, seg_done=agg["n"], audio_seconds=agg["a"], gen_seconds=row["gen_seconds"] + a["gen"])
+        a.update(t=now, gen=0.0, audio=0.0, n=0)
+        n, audio, gen = a["run"]
+        if n and (final or now - a["t_run"] >= 10):
+            s.q("INSERT INTO runs (ts, chapter_id, batch, segments, audio_seconds, gen_seconds) VALUES (?,?,?,?,?,?)",
+                (now, cid, self.engine.slots or self.engine.batch_size, n, audio, gen))
+            a["run"], a["t_run"] = [0, 0.0, 0.0], now
+
+    def _finish_chapter(self, cid):
+        s = self.store
+        with self._sl:
+            a = self._acct.get(cid) or {}
+        self._flush(cid, final=True)
+        row = s.q("SELECT * FROM chapters WHERE id=?", (cid,), one=True)
+        if row and row["status"] == "generating":
+            s.update("chapters", cid, status="done", finished_at=time.time(), master_status="pending")
+            if a.get("unfinished"):
+                s.event("warn", "generate", f"Re-sampled {a['unfinished']} segment(s) that did not finish", chapter_id=cid)
+            if a.get("notes"):
+                s.event("info", "generate", f"Re-took {len(a['notes'])} segment(s) that sounded off: " + "; ".join(a["notes"][:4]), chapter_id=cid)
+            s.event("info", "generate", f"Finished “{row['title']}”: {row['audio_seconds']/60:.1f} min audio in "
+                    f"{row['gen_seconds']:.0f}s", chapter_id=cid)
+        with self._sl:
+            self._feed = [f for f in self._feed if f["id"] != cid]
+            self._acct.pop(cid, None)
+            self._set_current()
+        self._qc_ref.pop(cid, None)
+        self.store.bump()
 
     def _generate(self, ch: dict):
         s, cid = self.store, ch["id"]
@@ -305,19 +652,29 @@ class Workers:
 
     # =============================================================== media
     def _media_loop(self):
+        """Mastering. Rendering has its own thread (_render_loop): with fast generation a chapter is finished every
+        few seconds, and videos queued behind an endless line of masters never started."""
         while True:
             try:
                 ch = self.store.q("SELECT * FROM chapters WHERE master_status='pending' AND status='done' "
                                   "ORDER BY finished_at LIMIT 1", one=True)
                 if ch:
                     self._master(ch); continue
+                time.sleep(1.5)
+            except Exception:
+                log.exception("media loop error")
+                time.sleep(2)
+
+    def _render_loop(self):
+        while True:
+            try:
                 ch = self.store.q("SELECT * FROM chapters WHERE video_status='queued' AND master_status='done' "
                                   "ORDER BY updated_at LIMIT 1", one=True)
                 if ch:
                     self._render(ch); continue
                 time.sleep(1.5)
             except Exception:
-                log.exception("media loop error")
+                log.exception("render loop error")
                 time.sleep(2)
 
     def _master(self, ch):
@@ -478,7 +835,7 @@ class Workers:
                                   ch["yt_tags"], ch["yt_category"], ch["yt_privacy"], ch["yt_publish_at"],
                                   ch["yt_made_for_kids"], ch["yt_synthetic"], ch["language"])
             vid = self.yt.upload(s.video_path(cid), meta, prog)
-            s.update("chapters", cid, yt_status="done", yt_video_id=vid, yt_progress=1, yt_uploaded_at=time.time())
+            s.update("chapters", cid, yt_status="done", yt_video_id=vid, yt_progress=1, yt_uploaded_at=time.time(), yt_live=None)  # follow the new video from scratch
             s.event("info", "youtube", f"Uploaded “{ch['title']}” → https://youtu.be/{vid}", chapter_id=cid)
             try:
                 self.yt.set_thumbnail(vid, self.thumbnail_for(ch))

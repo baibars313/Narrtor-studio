@@ -170,7 +170,7 @@ export function SpeedChart({ data }: { data: { audio_seconds: number; gen_second
   const avg = pts.length ? pts.reduce((a, b) => a + b, 0) / pts.length : 0;
   return (
     <div>
-      <div className="mb-2 flex justify-between text-xs text-muted-foreground"><span><Gauge className="mr-1 inline size-3.5" />Batch speed (× realtime)</span><span className="tabular">avg {avg.toFixed(1)}×</span></div>
+      <div className="mb-2 flex justify-between text-xs text-muted-foreground"><span><Gauge className="mr-1 inline size-3.5" />Generation speed (× realtime)</span><span className="tabular">avg {avg.toFixed(1)}×</span></div>
       {pts.length > 1 ? (
         <svg viewBox={`0 0 ${W} ${H}`} className="h-36 w-full overflow-visible" preserveAspectRatio="none">
           <defs><linearGradient id="sg" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stopColor="var(--primary)" stopOpacity=".35" /><stop offset="1" stopColor="var(--primary)" stopOpacity="0" /></linearGradient></defs>

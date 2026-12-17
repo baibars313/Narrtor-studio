@@ -6,7 +6,7 @@ import { AlertTriangle, ArrowLeft, ChevronLeft, ChevronRight, Clapperboard, Copy
   History, ImagePlus, Link2, Loader2, Pause, Pencil, Play, Radio, RefreshCw, RotateCcw, Save, Sparkles, Undo2, Upload, BookOpen, CheckCircle2, Search } from "lucide-react";
 import { toast } from "sonner";
 import { useQuery } from "@tanstack/react-query";
-import { api, upload, useAction, type Research, type YTSuggestion, useChapter, useEvents, useSegments, useVoices, useYT, type Chapter } from "@/lib/api";
+import { api, upload, useAction, type Research, type YTSuggestion, useChapter, useEvents, useSegments, useStatus, useVoices, useYT, type Chapter } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Textarea } from "@/components/ui/input";
@@ -182,6 +182,7 @@ function ScriptTab({ c }: { c: Chapter }) {
   const save = useAction(() => api(`/api/chapters/${c.id}`, { method: "PATCH", json: { ...f, seed: f.seed ?? undefined, clear_seed: f.seed == null } }), "Saved");
   const saveGen = useAction(async () => { await save.mutateAsync(); return api(`/api/chapters/${c.id}/generate`, { method: "POST" }); }, "Saved and queued");
   const locked = c.status === "generating";
+  const stream = !!useStatus().data?.stream;
 
   useEffect(() => {
     const t = setTimeout(() => f.text.trim() ? api("/api/split", { method: "POST", json: { text: f.text, chunk_chars: f.chunk_chars } }).then(setSplit).catch(() => {}) : setSplit(null), 400);
@@ -232,7 +233,7 @@ function ScriptTab({ c }: { c: Chapter }) {
               <Slider disabled={locked} value={[f.temperature]} min={0.5} max={1.2} step={0.05} onValueChange={([x]) => set("temperature", x)} /></Label>
             <div className="grid grid-cols-2 gap-3">
               <Label>Segment size<Input disabled={locked} type="number" min={80} max={600} step={10} value={f.chunk_chars} onChange={e => set("chunk_chars", +e.target.value || 280)} /></Label>
-              <Label>Seed<Input disabled={locked} type="number" placeholder="random" value={f.seed ?? ""} onChange={e => set("seed", e.target.value === "" ? null : +e.target.value)} /></Label>
+              <Label title={stream ? "Not used by the continuous-stream engine: sentences from several chapters share the GPU, so every take is random" : undefined}>Seed{stream ? " (not used)" : ""}<Input disabled={locked || stream} type="number" placeholder="random" value={f.seed ?? ""} onChange={e => set("seed", e.target.value === "" ? null : +e.target.value)} /></Label>
             </div>
           </CardContent>
         </Card>

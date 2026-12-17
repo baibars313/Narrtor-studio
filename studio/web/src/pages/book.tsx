@@ -9,7 +9,7 @@ import { toast } from "sonner";
 import { Youtube } from "@/components/icons";
 import { Select } from "@/components/ui/select";
 import { UploadDialog } from "@/components/upload-dialog";
-import { api, upload, useAction, useBook, useStatus, type Book, type Chapter } from "@/lib/api";
+import { api, onYouTube, upload, useAction, useBook, useStatus, type Book, type Chapter } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input, Label } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -20,18 +20,35 @@ import { usePlayer } from "@/components/player";
 import { AddChaptersButton } from "@/components/add-chapters";
 import { cn, fmtAgo, fmtDur, fmtLong, fmtNum } from "@/lib/utils";
 
-type Filter = "all" | "saved" | "working" | "ready" | "not_uploaded" | "uploaded" | "problems";
-const FILTERS: { k: Filter; label: string; test: (c: Chapter) => boolean }[] = [
-  { k: "all", label: "All", test: () => true },
-  { k: "saved", label: "Not generated", test: c => c.status === "draft" },
-  { k: "working", label: "In progress", test: c => ["queued", "generating", "paused"].includes(c.status) },
-  { k: "ready", label: "Ready", test: c => c.status === "done" },
-  { k: "not_uploaded", label: "Not on YouTube", test: c => c.status === "done" && !c.yt_video_id },
-  { k: "uploaded", label: "On YouTube", test: c => !!c.yt_video_id },
-  { k: "problems", label: "Problems", test: c => c.status === "failed" || c.status === "cancelled" || [c.video_status, c.yt_status, c.master_status].includes("failed") },
+type Filter = "all" | "merged" | "parts" | "unmerged" | "saved" | "working" | "ready" | "no_video" | "not_uploaded" | "uploaded" | "duplicates" | "problems";
+type Ctx = { parts: Set<string>; dups: Set<string> };
+const FILTERS: { k: Filter; label: string; tip: string; test: (c: Chapter, x: Ctx) => boolean }[] = [
+  { k: "all", label: "All", tip: "Everything in this book", test: () => true },
+  { k: "merged", label: "Merged videos", tip: "Long videos made from several chapters", test: c => isMerged(c) },
+  { k: "parts", label: "Already merged", tip: "Single chapters that are already inside a merged video (safe to delete)", test: (c, x) => x.parts.has(c.id) },
+  { k: "unmerged", label: "Not merged yet", tip: "Single chapters that no merged video contains", test: (c, x) => !isMerged(c) && !x.parts.has(c.id) },
+  { k: "saved", label: "Not generated", tip: "Saved text, no audio yet", test: c => c.status === "draft" },
+  { k: "working", label: "In progress", tip: "Queued, generating or paused", test: c => ["queued", "generating", "paused"].includes(c.status) },
+  { k: "ready", label: "Ready", tip: "Audio finished", test: c => c.status === "done" },
+  { k: "no_video", label: "Needs video", tip: "Audio finished but no video rendered", test: c => c.status === "done" && c.video_status !== "done" },
+  { k: "not_uploaded", label: "Not on YouTube", tip: "Finished but not uploaded", test: c => c.status === "done" && !onYouTube(c) },
+  { k: "uploaded", label: "On YouTube", tip: "Uploaded", test: c => onYouTube(c) },
+  { k: "duplicates", label: "Duplicates", tip: "The same chapter number imported more than once", test: (c, x) => x.dups.has(c.id) },
+  { k: "problems", label: "Problems", tip: "Something failed", test: c => c.status === "failed" || c.status === "cancelled" || [c.video_status, c.yt_status, c.master_status].includes("failed") },
 ];
 
 const chapterNo = (c: Chapter) => { const m = c.title.match(/\d+/); return m ? +m[0] : null; };
+const isMerged = (c: Chapter) => !!c.markers && c.markers.length > 1;
+
+/** The single chapters a merged video was made from (and any duplicate imports of them) that still exist. */
+function partsOf(m: Chapter, rows: Chapter[]): Chapter[] {
+  const mk = m.markers || [];
+  const ids = new Set(mk.map(x => x.id).filter(Boolean));
+  const nums = new Set(mk.map(x => x.title.match(/\d+/)?.[0]).filter(Boolean).map(Number));
+  const titles = new Set(mk.map(x => x.title.trim().toLowerCase()));
+  return rows.filter(r => r.id !== m.id && !isMerged(r) && (ids.has(r.id)
+    || (chapterNo(r) != null ? nums.has(chapterNo(r)!) : titles.has(r.title.trim().toLowerCase()))));
+}
 
 /** "288-317, 320" or "1-9": chapter numbers from titles; if a number matches no title, it means the n-th row. */
 function parseRange(q: string, rows: Chapter[]): Set<string> {
@@ -56,7 +73,7 @@ export default function BookPage() {
   const nav = useNavigate();
   const { data: b, isLoading } = useBook(id);
   const player = usePlayer();
-  const [dlg, setDlg] = useState<null | "edit" | "delete" | "merge" | "merge-upload" | "upload">(null);
+  const [dlg, setDlg] = useState<null | "edit" | "delete" | "merge" | "merge-upload" | "upload" | "delete-sel">(null);
   const [rows, setRows] = useState<Chapter[]>([]);
   const [sel, setSel] = useState<Set<string>>(new Set());
   const [anchor, setAnchor] = useState<string | null>(null);
@@ -68,12 +85,22 @@ export default function BookPage() {
   useEffect(() => { if (b?.chapter_list) setRows(b.chapter_list); }, [b?.chapter_list]);
   useEffect(() => { setSel(new Set()); setFilter("all"); setQ(""); }, [id]);
 
+  // merged videos always come first, then the single chapters in book order
+  const ordered = useMemo(() => [...rows.filter(isMerged), ...rows.filter(r => !isMerged(r))], [rows]);
+  const ctx = useMemo<Ctx>(() => {
+    const parts = new Set<string>();
+    rows.filter(isMerged).forEach(m => partsOf(m, rows).forEach(p => parts.add(p.id)));
+    const byNo = new Map<number, string[]>();
+    rows.forEach(r => { const n = chapterNo(r); if (n != null && !isMerged(r)) byNo.set(n, [...(byNo.get(n) || []), r.id]); });
+    return { parts, dups: new Set([...byNo.values()].filter(v => v.length > 1).flat()) };
+  }, [rows]);
   const visible = useMemo(() => {
     const f = FILTERS.find(x => x.k === filter)!;
     const s = q.trim().toLowerCase();
-    return rows.filter(c => f.test(c) && (!s || c.title.toLowerCase().includes(s)));
-  }, [rows, filter, q]);
-  const counts = useMemo(() => Object.fromEntries(FILTERS.map(f => [f.k, rows.filter(f.test).length])), [rows]);
+    return ordered.filter(c => f.test(c, ctx) && (!s || c.title.toLowerCase().includes(s)));
+  }, [ordered, ctx, filter, q]);
+  const counts = useMemo(() => Object.fromEntries(FILTERS.map(f => [f.k, rows.filter(c => f.test(c, ctx)).length])), [rows, ctx]);
+  const visMerged = visible.filter(isMerged), visSingle = visible.filter(c => !isMerged(c));
   const selected = rows.filter(r => sel.has(r.id));
   const selSeconds = selected.reduce((a, c) => a + (c.status === "done" ? (c.master_seconds || c.audio_seconds) : c.estimated_seconds), 0);
 
@@ -83,6 +110,7 @@ export default function BookPage() {
       const typing = (e.target as HTMLElement)?.closest("input, textarea, [contenteditable]");
       if (e.key === "Escape" && sel.size && !typing) setSel(new Set());
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a" && !typing) { e.preventDefault(); setSel(new Set(visible.map(v => v.id))); }
+      if (e.key === "Delete" && sel.size && !typing) setDlg("delete-sel");
     };
     window.addEventListener("keydown", on);
     return () => window.removeEventListener("keydown", on);
@@ -99,6 +127,12 @@ export default function BookPage() {
       return n;
     });
     setAnchor(c.id);
+  };
+  const selectParts = (ms: Chapter[]) => {
+    const ids = ms.flatMap(m => partsOf(m, rows).map(p => p.id));
+    if (!ids.length) { toast.info("Their separate chapters are already gone"); return; }
+    setSel(new Set(ids)); setFilter("all"); setQ("");
+    toast.success(`Selected ${ids.length} separate chapter(s) inside the merged video${ms.length > 1 ? "s" : ""}. Press Delete to remove them.`);
   };
   const applyRange = () => {
     const ids = parseRange(range, rows);
@@ -125,7 +159,7 @@ export default function BookPage() {
   const firstPlayable = rows.find(c => c.has_master || c.streamable);
   const canDrag = filter === "all" && !q && !sel.size;
   const onDragEnd = (e: DragEndEvent) => {
-    if (!e.over || e.active.id === e.over.id) return;
+    if (!e.over || e.active.id === e.over.id || rows.find(r => r.id === e.over!.id && isMerged(r))) return;
     const next = arrayMove(rows, rows.findIndex(r => r.id === e.active.id), rows.findIndex(r => r.id === e.over!.id));
     setRows(next);
     order.mutate(next.map(r => r.id));
@@ -200,9 +234,10 @@ export default function BookPage() {
         </div>
         <div className="flex gap-1.5 overflow-x-auto pb-0.5 scrollbar-thin">
           {FILTERS.map(f => (
-            <button key={f.k} onClick={() => setFilter(f.k)} className={cn("shrink-0 rounded-full border px-3 py-1 text-xs transition-colors",
+            <button key={f.k} title={f.tip} onClick={() => setFilter(f.k)} className={cn("shrink-0 rounded-full border px-3 py-1 text-xs transition-colors",
               filter === f.k ? "border-primary bg-primary/15 font-medium text-foreground" : "text-muted-foreground hover:bg-accent hover:text-foreground",
-              f.k === "problems" && counts[f.k] > 0 && filter !== f.k && "border-destructive/50 text-destructive")}>
+              f.k === "problems" && counts[f.k] > 0 && filter !== f.k && "border-destructive/50 text-destructive",
+              f.k !== "all" && counts[f.k] === 0 && filter !== f.k && "hidden")}>
               {f.label} <span className="tabular opacity-70">{counts[f.k]}</span>
             </button>
           ))}
@@ -220,12 +255,20 @@ export default function BookPage() {
               <span>{visible.length} chapter{visible.length === 1 ? "" : "s"}{filter !== "all" || q ? " shown" : ""}</span>
               {!canDrag && filter === "all" && !q && <span className="ml-auto">Clear the selection to reorder by dragging</span>}
             </div>
-            <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
-              <SortableContext items={visible.map(r => r.id)} strategy={verticalListSortingStrategy}>
-                <div className="divide-y">{visible.map(c => <ChapterRow key={c.id} c={c} n={rows.indexOf(c) + 1} drag={canDrag}
-                  selected={sel.has(c.id)} onPick={e => pick(c, e)} />)}</div>
-              </SortableContext>
-            </DndContext>
+            {visMerged.length > 0 && <>
+              {visSingle.length > 0 && <GroupHead icon={<Combine className="size-3.5" />} label="Merged videos" n={visMerged.length} />}
+              <div className="divide-y border-b">{visMerged.map(c => <ChapterRow key={c.id} c={c} n={rows.indexOf(c) + 1} drag={false}
+                selected={sel.has(c.id)} onPick={e => pick(c, e)} parts={partsOf(c, rows).length} onParts={() => selectParts([c])} />)}</div>
+            </>}
+            {visSingle.length > 0 && <>
+              {visMerged.length > 0 && <GroupHead label="Chapters" n={visSingle.length} />}
+              <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
+                <SortableContext items={visSingle.map(r => r.id)} strategy={verticalListSortingStrategy}>
+                  <div className="divide-y">{visSingle.map(c => <ChapterRow key={c.id} c={c} n={rows.indexOf(c) + 1} drag={canDrag}
+                    selected={sel.has(c.id)} onPick={e => pick(c, e)} merged={ctx.parts.has(c.id)} dup={ctx.dups.has(c.id)} />)}</div>
+                </SortableContext>
+              </DndContext>
+            </>}
           </>
         ) : rows.length ? (
           <div className="p-10 text-center text-sm text-muted-foreground">No chapters match. <button className="text-primary underline" onClick={() => { setFilter("all"); setQ(""); }}>Show all</button></div>
@@ -252,6 +295,9 @@ export default function BookPage() {
             <Button size="sm" variant="ghost" disabled={sel.size < 2} onClick={() => setDlg("merge")}><Combine />Merge</Button>
             <Button size="sm" variant="outline" disabled={sel.size < 2} onClick={() => setDlg("merge-upload")}><Combine />Merge &amp; upload</Button>
             <Button size="sm" onClick={() => setDlg("upload")}><Youtube />Upload{sel.size > 1 ? ` ${sel.size}` : ""}</Button>
+            {selected.some(isMerged) && <Tip content="Select the separate chapters these merged videos were made from">
+              <Button size="sm" variant="ghost" onClick={() => selectParts(selected.filter(isMerged))}><ListPlus />Select parts</Button></Tip>}
+            <Button size="sm" variant="ghost" className="text-destructive hover:text-destructive" onClick={() => setDlg("delete-sel")}><Trash2 />Delete</Button>
             <Button size="icon-sm" variant="ghost" aria-label="Clear selection" onClick={() => setSel(new Set())}><X /></Button>
           </div>
         </div>
@@ -260,6 +306,7 @@ export default function BookPage() {
       {(dlg === "upload" || dlg === "merge-upload") && <UploadDialog bookId={b.id} chapters={selected}
         mode={dlg === "merge-upload" ? "merge" : "each"} onClose={() => { setDlg(null); setSel(new Set()); }} />}
       {dlg === "merge" && <MergeDialog bookId={b.id} chapters={selected} onClose={() => setDlg(null)} onDone={() => setSel(new Set())} />}
+      {dlg === "delete-sel" && <DeleteDialog bookId={b.id} chapters={selected} rows={rows} onClose={() => setDlg(null)} onDone={() => setSel(new Set())} />}
       {dlg === "edit" && <BookDialog open onOpenChange={o => !o && setDlg(null)} book={b} />}
       <Confirm open={dlg === "delete"} onOpenChange={o => !o && setDlg(null)} title={`Delete “${b.title}”?`}
         body={`All ${b.chapters} chapters with their audio and videos are deleted. YouTube videos are not touched.`} action="Delete book"
@@ -274,8 +321,12 @@ const Pill = ({ k, v }: { k: string; v: React.ReactNode }) => (
 
 const STRIPE: Record<string, string> = { done: "bg-success", generating: "bg-primary", queued: "bg-warning", paused: "bg-info", failed: "bg-destructive", cancelled: "bg-muted-foreground/40", draft: "bg-transparent" };
 
-function ChapterRow({ c, n, selected, onPick, drag }: { c: Chapter; n: number; selected: boolean; drag: boolean;
-  onPick: (e: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }) => void }) {
+const GroupHead = ({ icon, label, n }: { icon?: React.ReactNode; label: string; n: number }) => (
+  <div className="flex items-center gap-1.5 border-b bg-secondary/20 px-4 py-1.5 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{icon}{label}<span className="tabular opacity-70">{n}</span></div>
+);
+
+function ChapterRow({ c, n, selected, onPick, drag, parts, onParts, merged, dup }: { c: Chapter; n: number; selected: boolean; drag: boolean;
+  onPick: (e: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean }) => void; parts?: number; onParts?: () => void; merged?: boolean; dup?: boolean }) {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: c.id, disabled: !drag });
   const audio = c.master_seconds || c.audio_seconds;
   return (
@@ -292,7 +343,11 @@ function ChapterRow({ c, n, selected, onPick, drag }: { c: Chapter; n: number; s
         <div className="flex flex-wrap items-center gap-1.5">
           <Link to={`/chapters/${c.id}`} className="truncate font-medium hover:text-primary" onClick={e => (e.ctrlKey || e.metaKey || e.shiftKey) && e.preventDefault()}>{c.title}</Link>
           <StatusBadge ch={c} />
-          {c.markers && c.markers.length > 1 && <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground">{c.markers.length} merged</span>}
+          {isMerged(c) && <span className="rounded-full bg-primary/15 px-2 py-0.5 text-[11px] font-medium text-primary"><Combine className="mr-0.5 inline size-3" />{c.markers!.length} chapters</span>}
+          {isMerged(c) && !!parts && <button onClick={onParts} className="rounded-full border px-2 py-0.5 text-[11px] text-muted-foreground hover:border-primary hover:text-foreground">
+            {parts} separate part{parts === 1 ? "" : "s"} still here · select</button>}
+          {merged && <span className="rounded-full bg-secondary px-2 py-0.5 text-[11px] text-muted-foreground">in a merged video</span>}
+          {dup && <span className="rounded-full bg-warning/15 px-2 py-0.5 text-[11px] text-warning">duplicate</span>}
           {(c.master_status === "running" || (c.master_status === "pending" && c.status === "done")) && <TaskBadge kind="master" status={c.master_status} progress={c.master_progress} />}
           <TaskBadge kind="video" status={c.video_status} progress={c.video_progress} />
           <TaskBadge kind="youtube" status={c.yt_status} progress={c.yt_progress} />
@@ -362,6 +417,43 @@ function MergeDialog({ bookId, chapters, onClose, onDone }: { bookId: string; ch
         <label className="flex cursor-pointer items-center gap-2 text-sm"><Switch checked={del} onCheckedChange={setDel} />Delete the separate chapters afterwards</label>
         <DialogFooter><Button variant="outline" onClick={onClose}>Cancel</Button>
           <Button disabled={merge.isPending} onClick={() => merge.mutate(undefined, { onSuccess: (r: any) => { onDone(); onClose(); nav(`/chapters/${r.id}`); } })}><Combine />Merge</Button></DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function DeleteDialog({ bookId, chapters, rows, onClose, onDone }: { bookId: string; chapters: Chapter[]; rows: Chapter[]; onClose: () => void; onDone: () => void }) {
+  const merged = chapters.filter(isMerged);
+  const extra = useMemo(() => {
+    const picked = new Set(chapters.map(c => c.id));
+    const out = new Map<string, Chapter>();
+    merged.forEach(m => partsOf(m, rows).forEach(p => { if (!picked.has(p.id)) out.set(p.id, p); }));
+    return [...out.values()];
+  }, [chapters, rows]);
+  const [withParts, setWithParts] = useState(false);
+  const all = withParts ? [...chapters, ...extra] : chapters;
+  const busy = all.filter(c => c.status === "generating").length;
+  const onYt = all.filter(onYouTube).length;
+  const del = useAction(() => api(`/api/books/${bookId}/delete-chapters`, { method: "POST", json: { ids: all.map(c => c.id) } }),
+    (r: any) => `Deleted ${r.deleted} chapter(s)` + (r.skipped?.length ? ` · ${r.skipped.length} skipped (generating)` : ""));
+  return (
+    <Dialog open onOpenChange={o => !o && onClose()}>
+      <DialogContent className="w-[min(94vw,520px)]">
+        <DialogHeader><DialogTitle>Delete {all.length} chapter{all.length === 1 ? "" : "s"}?</DialogTitle>
+          <DialogDescription>Their text, audio and videos are removed from Narrator Studio. This can’t be undone.</DialogDescription></DialogHeader>
+        <ol className="max-h-48 divide-y overflow-y-auto rounded-lg border text-sm scrollbar-thin">
+          {all.map(c => <li key={c.id} className="flex justify-between gap-3 px-3 py-1.5"><span className="truncate">{isMerged(c) && <Combine className="mr-1 inline size-3.5 text-primary" />}{c.title}</span>
+            <span className="shrink-0 text-xs text-muted-foreground">{c.status === "done" ? fmtDur(c.master_seconds || c.audio_seconds) : c.status}</span></li>)}
+        </ol>
+        {extra.length > 0 && <label className="flex cursor-pointer items-center gap-2 text-sm"><Switch checked={withParts} onCheckedChange={setWithParts} />
+          Also delete the {extra.length} separate chapter{extra.length === 1 ? "" : "s"} inside the selected merged video{merged.length > 1 ? "s" : ""}</label>}
+        {merged.length > 0 && !withParts && <p className="text-xs text-muted-foreground">Tip: to keep a merged video and only remove its separate chapters, use “Select parts” instead.</p>}
+        {(onYt > 0 || busy > 0) && <div className="rounded-lg bg-warning/10 px-3 py-2 text-sm text-warning">
+          {onYt > 0 && <div>{onYt} of these {onYt === 1 ? "is" : "are"} on YouTube: the YouTube video{onYt === 1 ? "" : "s"} stay online.</div>}
+          {busy > 0 && <div>{busy} {busy === 1 ? "is" : "are"} generating right now and will be skipped.</div>}
+        </div>}
+        <DialogFooter><Button variant="outline" onClick={onClose}>Cancel</Button>
+          <Button variant="destructive" disabled={del.isPending} onClick={() => del.mutate(undefined, { onSuccess: () => { onDone(); onClose(); } })}><Trash2 />Delete {all.length}</Button></DialogFooter>
       </DialogContent>
     </Dialog>
   );

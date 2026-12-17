@@ -2,8 +2,8 @@ import { Youtube } from "@/components/icons";
 import * as React from "react";
 import { useState } from "react";
 import { AlertTriangle, CheckCircle2, CircleDashed, Clapperboard, Headphones, Loader2, MoreHorizontal, Pause, Play,
-  FileText, RefreshCw, RotateCcw, Sparkles, Square, Trash2, Upload } from "lucide-react";
-import { api, useAction, type Chapter, type ChapterStatus, type TaskStatus } from "@/lib/api";
+  FileText, RefreshCw, RotateCcw, Scissors, Sparkles, Square, Trash2, Upload } from "lucide-react";
+import { api, onYouTube, useAction, YT_MAX_SECONDS, type Chapter, type ChapterStatus, type TaskStatus } from "@/lib/api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -97,6 +97,9 @@ export function ChapterControls({ ch, compact = false }: { ch: Chapter; compact?
   const stop = useAction(() => post("stop"), "Stopping");
   const render = useAction(() => post("render"), "Video render queued");
   const del = useAction(() => api(`/api/chapters/${ch.id}`, { method: "DELETE" }), "Chapter deleted");
+  const split = useAction(() => post("split?parts=2"), (r: any) => `Split into ${r.chapters.map((c: any) => c.title).join(" and ")} (audio reused, mastering now)`);
+  const merged = !!ch.markers && ch.markers.length > 1;
+  const ytGone = ch.yt_live?.state === "deleted";
   const [confirm, setConfirm] = useState<null | "delete" | "restart">(null);
   const [uploading, setUploading] = useState(false);
   const canPlay = ch.has_master || ch.streamable || ch.seg_done > 0;
@@ -123,13 +126,18 @@ export function ChapterControls({ ch, compact = false }: { ch: Chapter; compact?
       </>}
       {ch.status === "queued" && <Tip content="Hold in queue"><Button size={size as any} variant="outline" onClick={() => pause.mutate()}><Pause />{!compact && "Hold"}</Button></Tip>}
       {ch.status === "paused" && <Button size={size as any} onClick={() => resume.mutate()}><Play />{!compact && "Resume"}</Button>}
+      {ytGone && !["queued", "uploading"].includes(ch.yt_status) && (
+        <Tip content={(ch.master_seconds || 0) > YT_MAX_SECONDS ? "Over YouTube's 12-hour limit: split it in half first" : "YouTube deleted this video: upload it again"}>
+          <Button size={"sm" as any} variant="outline" onClick={() => (ch.master_seconds || 0) > YT_MAX_SECONDS ? split.mutate() : setUploading(true)}>
+            <Youtube />{(ch.master_seconds || 0) > YT_MAX_SECONDS ? "Split & re-upload" : "Re-upload"}</Button></Tip>)}
       <DropdownMenu>
         <DropdownMenuTrigger asChild><Button size="icon-sm" variant="ghost"><MoreHorizontal /></Button></DropdownMenuTrigger>
         <DropdownMenuContent>
           {ch.status !== "generating" && ch.chars > 0 && <DropdownMenuItem onSelect={() => ch.seg_done ? setConfirm("restart") : gen.mutate(false)}><RotateCcw />Regenerate from scratch</DropdownMenuItem>}
           {ch.stale && ch.status !== "generating" && <DropdownMenuItem onSelect={() => gen.mutate(false)}><RefreshCw />Regenerate with edits</DropdownMenuItem>}
           {ch.status === "done" && <DropdownMenuItem onSelect={() => render.mutate()}><Clapperboard />Render video</DropdownMenuItem>}
-          {ch.chars > 0 && !["queued", "uploading"].includes(ch.yt_status) && <DropdownMenuItem onSelect={() => setUploading(true)}><Youtube />{ch.yt_video_id ? "Upload to YouTube again…" : "Upload to YouTube…"}</DropdownMenuItem>}
+          {ch.chars > 0 && !["queued", "uploading"].includes(ch.yt_status) && <DropdownMenuItem onSelect={() => setUploading(true)}><Youtube />{ytGone ? "Re-upload (deleted on YouTube)…" : ch.yt_video_id ? "Upload to YouTube again…" : "Upload to YouTube…"}</DropdownMenuItem>}
+          {merged && ch.status !== "generating" && <DropdownMenuItem onSelect={() => split.mutate()}><Scissors />Split in half (two videos)</DropdownMenuItem>}
           {ch.has_master && <DropdownMenuItem asChild><a href={`/api/chapters/${ch.id}/audio?format=mp3&download=true`}><Upload className="rotate-180" />Download MP3</a></DropdownMenuItem>}
           {ch.has_master && <DropdownMenuItem asChild><a href={`/api/chapters/${ch.id}/audio?format=flac&download=true`}><Upload className="rotate-180" />Download FLAC (lossless)</a></DropdownMenuItem>}
           {ch.video_status === "done" && <DropdownMenuItem asChild><a href={`/api/chapters/${ch.id}/video?download=true`}><Upload className="rotate-180" />Download MP4</a></DropdownMenuItem>}

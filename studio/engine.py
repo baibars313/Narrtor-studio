@@ -5,8 +5,11 @@ Long-form synthesis engine: chapter text -> chunks -> batched fast generation ->
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
+from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Callable, Optional
 
 import numpy as np
@@ -34,6 +37,40 @@ def sampling(temperature: float) -> dict:
 
 class Cancelled(Exception):
     pass
+
+
+@dataclass
+class Job:
+    """One sentence for the stream engine. `key` is the caller's id for it (e.g. (chapter id, segment index))."""
+    key: object
+    text: str
+    speaker: str
+    language: str = "English"
+    instruct: str = ""
+    temperature: float = 0.6
+    tries: int = 0      # takes of this sentence already made (unfinished retry, delivery retake)
+    retake: bool = False
+
+
+class _RamEmbedding(torch.nn.Module):
+    """
+    The talker's text-embedding table (~470 MB), kept in system RAM instead of VRAM. It is a pure lookup of
+    ~100 token rows per sentence, so the result is bit-identical; the VRAM it frees holds ~7 more stream slots.
+    The table is a plain tensor attribute (not a Parameter), so `.to()` / `.device` of the model ignore it.
+    """
+
+    def __init__(self, emb: torch.nn.Embedding, device):
+        super().__init__()
+        self._table = emb.weight.detach().to("cpu")
+        self._dev = device
+        self.num_embeddings, self.embedding_dim = emb.num_embeddings, emb.embedding_dim
+
+    @property
+    def weight(self):
+        return self._table
+
+    def forward(self, ids):
+        return self._table[ids.to("cpu")].to(self._dev)
 
 
 def _trim(w: np.ndarray, sr: int, top_db: float = 45.0, keep: float = 0.04) -> np.ndarray:
@@ -80,6 +117,14 @@ class Engine:
         self.tts = None
         self.sr = 24000
         self._lock = threading.Lock()
+        # stream mode (continuous batching): on unless STUDIO_STREAM=0. STUDIO_SLOTS caps the slots (default: what fits)
+        self.stream_mode = fast and os.environ.get("STUDIO_STREAM", "1") != "0"
+        self.slot_limit = self._slot_cap = int(os.environ.get("STUDIO_SLOTS", "0") or 0) or 48
+        self.slots = 0          # slots of the current / last stream pass (for the status page)
+        self.short = False      # that pass was sized for a small job (fewer slots than would fit)
+        self.talker = None
+        self._key = None
+        self._ins_cache: dict = {}
 
     # ------------------------------------------------------------------ setup
     def load(self):
@@ -93,7 +138,14 @@ class Engine:
             if self.tts.model.tts_model_type != "custom_voice":
                 raise RuntimeError("Studio currently supports the CustomVoice model only")
             if self.fast:
-                fast_talker.install(self.tts)
+                from . import stream_talker
+                self.talker = stream_talker.install(self.tts)  # stream loop + the classic batch loop
+                if self.stream_mode:
+                    tm = self.tts.model.talker.model
+                    if isinstance(tm.text_embedding, torch.nn.Embedding):
+                        tm.text_embedding = _RamEmbedding(tm.text_embedding, self.tts.model.talker.device)
+                        torch.cuda.empty_cache()
+                    self._key = self._sampling_key()
             self.sr = int(self.tts.model.speech_tokenizer.get_output_sample_rate())
             self.status = "ready"
             log.info("model loaded in %.1fs (fast=%s)", time.time() - t, self.fast)
@@ -114,6 +166,175 @@ class Engine:
         langs = self.tts.get_supported_languages() if self.tts else None
         return ["Auto"] + [l.title() for l in (langs or []) if l.lower() != "auto"]
 
+    # ----------------------------------------------------------------- stream
+    RESERVE = 1500 * 2**20   # kept free next to the slots: one decode (<= 820 MB), staged prompts, a solo row, slack
+
+    @staticmethod
+    def frame_cap(text: str) -> int:
+        """Runaway guard for one sentence: 1.6x its expected length + 40 frames."""
+        return int(estimate_seconds(text) * FRAME_RATE * 1.6 + 40)
+
+    def _capture(self, jobs):
+        """What the library would pass to talker.generate for these sentences (prompt embeddings, mask, settings)."""
+        tts = self.tts
+        speakers = [self.speaker_id(j.speaker) for j in jobs]
+        languages = [j.language for j in jobs]
+        tts._validate_languages(languages)
+        tts._validate_speakers(speakers)
+        input_ids = tts._tokenize_texts([tts._build_assistant_text(j.text) for j in jobs])
+        ins = []
+        for j in jobs:
+            if j.instruct and j.instruct not in self._ins_cache:
+                if len(self._ins_cache) > 64:
+                    self._ins_cache.clear()
+                self._ins_cache[j.instruct] = tts._tokenize_texts([tts._build_instruct_text(j.instruct)])[0]
+            ins.append(self._ins_cache[j.instruct] if j.instruct else None)
+        kwargs = tts._merge_generate_kwargs(max_new_tokens=2000, **sampling(jobs[0].temperature))
+        from .stream_talker import Captured
+        box: dict = {}
+        self.talker._capture = box
+        try:
+            tts.model.generate(input_ids=input_ids, instruct_ids=ins, languages=languages, speakers=speakers,
+                               non_streaming_mode=True, **kwargs)
+        except Captured:
+            pass
+        finally:
+            self.talker._capture = None
+        if "inputs_embeds" not in box:
+            raise RuntimeError("could not capture the talker inputs")
+        return box
+
+    def _sampling_key(self):
+        """Sampling settings shared by every sentence (the temperature is per sentence)."""
+        k = self._capture([Job(None, "Hello.", self.tts.get_supported_speakers()[0])])
+        return (bool(k["do_sample"]), int(k["top_k"] or 0), float(k["top_p"] if k["top_p"] is not None else 1.0),
+                float(k["repetition_penalty"] or 1.0), bool(k["subtalker_dosample"]), float(k["subtalker_temperature"]),
+                int(k["subtalker_top_k"] or 0), float(k["subtalker_top_p"] if k["subtalker_top_p"] is not None else 1.0),
+                tuple(sorted(k.get("suppress_tokens") or ())), int(k.get("min_new_tokens") or 0))
+
+    def plan(self, max_chars: int = 300, grow: int = 0, expect: int = 0):
+        """(slots, cache columns) for a stream pass: the cache is sized for sentences of `max_chars` at 1.35x their
+        expected length (a sentence that really needs its full 1.6x cap is finished on its own, see StreamTalker.run);
+        the slots are what fits in the free VRAM next to RESERVE, or fewer when only `expect` sentences are waiting
+        (a frame costs the same whether a slot is busy or not, so a small job runs faster on few slots)."""
+        tk = self.talker
+        c = max(120, min(int(max_chars), 330))
+        need = 12 + 30 + c / 3.4 + (c / 14.0 * FRAME_RATE * 1.35 + 40) + 2   # prompt (roles, style, text) + frames
+        L = int(-(-max(need, grow, 384) // 32) * 32)
+        st = tk._st
+        free, _ = torch.cuda.mem_get_info(self.device)
+        pool = torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device)
+        per_col = tk.col_bytes + 8 * tk.n_groups
+        want = min(self.slot_limit, max(8, -(-int(expect) // 8) * 8)) if expect else self.slot_limit
+        fit = lambda cols, mine: max(4, min(self.slot_limit, int((free + pool + mine - self.RESERVE) // (cols * per_col + 2**16))))
+        if st is not None and L <= st.L <= L + 96:   # keep the captured graph when it still suits
+            full = fit(st.L, st.B * st.L * per_col)
+            b = min(full, want)
+            if 0.8 * b <= st.B <= b:
+                self.short = st.B < full
+                return st.B, st.L
+        full = fit(L, st.B * st.L * per_col if st is not None else 0)
+        self.short = min(full, want) < full
+        return min(full, want), L
+
+    def _decode(self, codes) -> np.ndarray:
+        """Codes [T,16] -> waveform, one sentence per call (fastest, and a quarter of the memory of 4 at once)."""
+        tok = self.tts.model.speech_tokenizer
+        try:
+            w, _ = tok.decode([{"audio_codes": codes}])
+        except torch.cuda.OutOfMemoryError:
+            torch.cuda.empty_cache()   # once more with the allocator's cached blocks released
+            w, _ = tok.decode([{"audio_codes": codes}])
+        return np.asarray(w[0], dtype=np.float32)
+
+    def stream(self, take, sink, exhausted, control=None, giveback=None, max_chars: int = 300, expect: int = 0):
+        """
+        Continuous generation: keeps every slot busy with the next sentence from `take` until the source is dry.
+
+          take(n) -> list[Job]            next sentences in the order they should be spoken ([] = none right now)
+          sink(job, wav, info)            one finished take: float32 waveform (None on error) and
+                                          info = {"unfinished", "frames", "seconds" (GPU time for it), "error"}
+          exhausted() -> bool             no more jobs will come (asked only while nothing is running)
+          control() -> "run"|"drain"|"abort", giveback(jobs): see StreamTalker.run
+          expect                          about how many sentences are waiting (0 = many): sizes the slots
+        Returns totals of the pass.
+        """
+        if self.status != "ready":
+            raise RuntimeError(f"engine not ready ({self.status})")
+        if not self.stream_mode:
+            raise RuntimeError("stream mode is off")
+        with self._lock:
+            self.slot_limit = self._slot_cap   # an out-of-memory cut lasts for one call only
+            mark = [time.perf_counter()]
+
+            def spent():
+                now = time.perf_counter()
+                dt, mark[0] = now - mark[0], now
+                return dt
+
+            def emit(job, codes, unfinished):
+                wav = self._decode(codes)
+                sink(job, wav, {"unfinished": bool(unfinished), "frames": int(codes.shape[0]), "seconds": spent(), "error": None})
+
+            def prep(jobs):
+                try:
+                    args = self._capture(jobs)
+                except torch.cuda.OutOfMemoryError:
+                    raise
+                except Exception as e:  # one bad sentence (unknown voice, ...) must not take the others down
+                    if len(jobs) > 1:
+                        good = []
+                        for j in jobs:
+                            g, *_ = prep([j])
+                            good += g
+                        if not good:
+                            return [], None, [], []
+                        args = self._capture(good)
+                        jobs = good
+                    else:
+                        sink(jobs[0], None, {"unfinished": False, "frames": 0, "seconds": 0.0, "error": f"{type(e).__name__}: {e}"})
+                        return [], None, [], []
+                return jobs, args, [self.frame_cap(j.text) for j in jobs], [j.temperature for j in jobs]
+
+            def solo(job):
+                # a sentence too long for the stream cache: the classic loop runs it alone (rare)
+                wavs, unfinished = self._gen_batch([job.text], job.speaker, job.language, job.instruct,
+                                                   sampling(job.temperature), self.frame_budget([job.text]), quiet=True)
+                self.talker._graphs.clear()
+                sink(job, wavs[0], {"unfinished": bool(unfinished), "frames": int(len(wavs[0]) / self.sr * FRAME_RATE),
+                                    "seconds": spent(), "error": None})
+
+            tot = SimpleNamespace(rows=0, frames=0, row_frames=0, slot_frames=0, seconds=0.0, t_step=0.0, t_prefill=0.0,
+                                  t_emit=0.0, unfinished=0, solo=0, B=0, L=0, mode="run")
+            grow = 0
+            while True:
+                B, L = self.plan(max_chars, grow, expect)
+                self.slots = B
+                try:
+                    s = self.talker.run(B, L, self._key, take, prep, emit, exhausted, control, giveback, solo)
+                except torch.cuda.OutOfMemoryError:
+                    self.talker.clear()
+                    torch.cuda.empty_cache()
+                    if B <= 4:
+                        raise
+                    self.slot_limit = max(4, int(B * 0.75))
+                    log.warning("CUDA out of memory: stream slots %d -> %d", B, self.slot_limit)
+                    continue
+                for k in ("rows", "frames", "row_frames", "slot_frames", "seconds", "t_step", "t_prefill", "t_emit", "unfinished", "solo"):
+                    setattr(tot, k, getattr(tot, k) + getattr(s, k))
+                tot.B, tot.L, tot.mode = B, L, s.mode
+                if s.rows:
+                    audio = s.row_frames / FRAME_RATE
+                    log.info("stream pass: %d sentences, %.1f min audio in %.1fs = %.1fx realtime | %d slots x %d cols, "
+                             "%.1f ms/frame, slots busy %.0f%% | frames %.0f%%, decode %.0f%%, prompts %.0f%% of the time%s",
+                             s.rows, audio / 60, s.seconds, audio / max(1e-6, s.seconds), B, L, 1000 * s.t_step / max(1, s.frames),
+                             100 * s.slot_frames / max(1, s.frames * B), 100 * s.t_step / s.seconds, 100 * s.t_emit / s.seconds,
+                             100 * s.t_prefill / s.seconds, f" | {s.solo} long sentence(s) run alone" if s.solo else "")
+                if s.grow and s.mode != "abort" and (control is None or control() == "run"):
+                    grow = s.grow
+                    continue
+                return tot
+
     # ------------------------------------------------------------- generation
     @staticmethod
     def frame_budget(texts) -> int:
@@ -121,7 +342,7 @@ class Engine:
         est = max(estimate_seconds(t) for t in texts) * FRAME_RATE
         return int(min(2000, max(150, est * 2.2 + 60)))
 
-    def _gen_batch(self, texts, speaker, language, instruct, gen, max_new):
+    def _gen_batch(self, texts, speaker, language, instruct, gen, max_new, quiet=False):
         tts = self.tts
         m = tts.model
         n = len(texts)
@@ -163,8 +384,9 @@ class Engine:
                 continue
             wavs.extend(np.asarray(x, dtype=np.float32) for x in w)
             i += len(part)
-        log.info("batch of %d: %d frames, generate %.1fs (graph capture %.1fs), decode %.1fs",
-                 n, stats.get("frames", -1), t1 - t0, stats.get("capture_s", 0.0), time.time() - t1)
+        if not quiet:
+            log.info("batch of %d: %d frames, generate %.1fs (graph capture %.1fs), decode %.1fs",
+                     n, stats.get("frames", -1), t1 - t0, stats.get("capture_s", 0.0), time.time() - t1)
         return wavs, stats.get("unfinished_rows", [])
 
     def synthesize(

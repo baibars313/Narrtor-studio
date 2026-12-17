@@ -121,7 +121,8 @@ DEFAULT_SETTINGS = {
     "queue_paused": False,
     "stream_threshold": 60,       # seconds of audio buffered before live playback is offered
     "loudness_target": -16.0,
-    "voice_tone": 1.0,            # de-harsh EQ on masters: 0 off, 1 soft, 1.5 extra soft     # LUFS for mastered audio (YouTube normalizes to ~-14)
+    "voice_tone": 1.0,            # de-harsh EQ on masters: 0 off, 1 soft, 1.5 extra soft
+    "narration_speed": 1.25,      # playback tempo of new masters (pitch kept); the model itself talks ~143 wpm
     "video_encoder": "libx264",
     "session_secret": None,
     "auto_cleanup": True,         # clean pasted text with DeepSeek before narration

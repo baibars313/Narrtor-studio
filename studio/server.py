@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Optional
 
 import uvicorn
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -30,7 +30,7 @@ from .cleanup import dedupe_paragraphs, rule_clean, split_chapters, tidy_title
 from .db import Store, new_id
 from .engine import Engine
 from .textsplit import estimate_seconds, split_text
-from .workers import Workers, text_hash
+from .workers import Workers, part_starts, text_hash
 from .youtube import YouTube, YouTubeError
 
 ROOT = Path(__file__).resolve().parent
@@ -120,6 +120,17 @@ class MergeIn(BaseModel):
     delete_sources: bool = False
 
 
+YT_MAX_SECONDS = 11.9 * 3600
+
+
+def fmt_h(sec: float) -> str:
+    return f"{int(sec // 3600)} h {int(sec % 3600 // 60):02d} min"   # YouTube refuses videos of 12 hours or more
+
+
+class DeleteIn(BaseModel):
+    ids: list[str] = Field(..., min_length=1, max_length=2000)
+
+
 class UploadIn(BaseModel):
     privacy: str = Field("private", pattern="^(private|unlisted|public)$")
     publish_at: Optional[str] = None          # ISO time: uploads private, YouTube publishes it then
@@ -158,6 +169,7 @@ class SettingsIn(BaseModel):
     stream_threshold: Optional[int] = Field(None, ge=0, le=600)
     loudness_target: Optional[float] = Field(None, ge=-30, le=-8)
     voice_tone: Optional[float] = Field(None, ge=0, le=2)
+    narration_speed: Optional[float] = Field(None, ge=0.7, le=1.5)
     video_encoder: Optional[str] = Field(None, pattern="^(libx264|h264_nvenc)$")
     auto_cleanup: Optional[bool] = None
     yt_auto_meta: Optional[bool] = None
@@ -292,12 +304,12 @@ def create_app(store: Store, engine: Engine, password: Optional[str]) -> FastAPI
             text = rule_clean(text)
             clean_status = "pending" if workers.cleaner.available else "none"
         store.q("""INSERT INTO chapters (id, book_id, position, title, description, text, speaker, language, instruct,
-                   temperature, status, queue_order, created_at, updated_at, original_text, clean_status)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   temperature, speed, status, queue_order, created_at, updated_at, original_text, clean_status)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (cid, book["id"], position, title, body.description.strip(), text,
                  body.speaker or book["speaker"], body.language or book["language"],
                  book["instruct"] if body.instruct is None else body.instruct.strip(),
-                 body.temperature or book["temperature"],
+                 body.temperature or book["temperature"], float(store.get_setting("narration_speed")),
                  "queued" if queue else "draft", next_order() if queue else None, now, now, original, clean_status))
         if clean_status == "pending":
             workers.clean_wake.set()
@@ -350,7 +362,8 @@ def create_app(store: Store, engine: Engine, password: Optional[str]) -> FastAPI
                            WHERE master_status IN ('pending','running') OR video_status IN ('queued','rendering')
                            OR yt_status IN ('queued','uploading') ORDER BY updated_at""")
         return {"engine": engine.status, "engine_error": engine.error, "fast": engine.fast,
-                "batch_size": engine.batch_size, "gpu": gpu, "queue_paused": store.get_setting("queue_paused"),
+                "batch_size": (engine.slots or engine.slot_limit) if engine.stream_mode else engine.batch_size,
+                "stream": engine.stream_mode, "gpu": gpu, "queue_paused": store.get_setting("queue_paused"),
                 "counts": counts, "current": cur, "media": media, "version": store.version,
                 "queue_eta_seconds": round(queued_segments * per_seg, 1),
                 "speed": round(runs["a"] / runs["g"], 2) if runs and runs["g"] else None,
@@ -566,6 +579,66 @@ def create_app(store: Store, engine: Engine, password: Optional[str]) -> FastAPI
         workers.poke()
         return {"missing_segments": missing, **pub_chapter(chapter_or_404(cid))}
 
+    @app.post("/api/chapters/{cid}/split")
+    def split_merged(cid: str, parts: int = Query(2, ge=2, le=8)):
+        """Split a merged chapter into merged chapters of about equal length (e.g. a 13 h video into two of 6.5 h),
+        cut at chapter boundaries. Its own finished audio is reused (hard links), so the separate chapters it was
+        made from are not needed. The original is kept; delete it when you are happy with the halves."""
+        c = chapter_or_404(cid)
+        marks = json.loads(c["markers"]) if c["markers"] else []
+        if len(marks) < 2 * parts - 1:
+            raise HTTPException(400, "not a merged chapter with enough chapters to split")
+        if c["status"] != "done":
+            raise HTTPException(409, "finish generating it first")
+        segs = store.q("SELECT * FROM segments WHERE chapter_id=? ORDER BY idx", (cid,))
+        if not segs or any(sg["status"] != "done" or not store.segment_path(cid, sg["idx"]).exists() for sg in segs):
+            raise HTTPException(409, "some of its audio is missing: regenerate it first")
+        first = part_starts(marks, segs)
+        cum, t = [], 0.0
+        for sg in segs:
+            cum.append(t); t += (sg["duration"] or 0) + (sg["pause_after"] or 0)
+        cuts = sorted({min(range(1, len(marks)), key=lambda i: abs(cum[first[i]] - t * k / parts)) for k in range(1, parts)})
+        bounds = [0, *cuts, len(marks)]
+        num = lambda x: (m.group() if (m := re.search(r"\d+", x)) else None)
+        made, now = [], time.time()
+        for n, (a, b) in enumerate(zip(bounds, bounds[1:])):
+            s0, s1 = first[a], (first[b] if b < len(marks) else len(segs))
+            c0, c1 = marks[a]["char"], (marks[b]["char"] if b < len(marks) else len(c["text"]))
+            na, nb = num(marks[a]["title"]), num(marks[b - 1]["title"])
+            title = f"Chapters {na}–{nb}" if na and nb else f"{c['title']} (part {n + 1})"
+            sub = [dict(m, char=m["char"] - c0, start=None) for m in marks[a:b]]
+            nid = new_id()
+            store.q("""INSERT INTO chapters (id, book_id, position, title, description, text, speaker, language, instruct,
+                       temperature, chunk_chars, speed, status, created_at, updated_at, markers, clean_status)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (nid, c["book_id"], c["position"] + (n + 1) / 100, title, "", c["text"][c0:c1].strip(), c["speaker"],
+                     c["language"], c["instruct"], c["temperature"], c["chunk_chars"], c["speed"], "draft", now, now,
+                     json.dumps(sub), c["clean_status"]))
+            audio = 0.0
+            for k, sg in enumerate(segs[s0:s1]):
+                src, out = store.segment_path(cid, sg["idx"]), store.segment_path(nid, k)
+                try:
+                    os.link(src, out)
+                except OSError:
+                    shutil.copy2(src, out)
+                store.q("INSERT INTO segments (chapter_id, idx, text, pause_after, status, duration) VALUES (?,?,?,?,?,?)",
+                        (nid, k, sg["text"], sg["pause_after"], "done", sg["duration"]))
+                audio += sg["duration"] or 0
+            row = chapter_or_404(nid)
+            store.update("chapters", nid, seg_total=s1 - s0, seg_done=s1 - s0, audio_seconds=audio,
+                         gen_seconds=(c["gen_seconds"] or 0) * audio / max(1e-6, c["audio_seconds"] or audio),
+                         built_hash=text_hash(row), status="done", master_status="pending", finished_at=now)
+            made.append(nid)
+        ids = [r["id"] for r in store.q("SELECT id FROM chapters WHERE book_id=? ORDER BY position, created_at", (c["book_id"],))]
+        with store.lock:
+            store.db.executemany("UPDATE chapters SET position=? WHERE id=?", [(n + 1, i) for n, i in enumerate(ids)])
+        store.bump()
+        out = [pub_chapter(chapter_or_404(i)) for i in made]
+        store.event("info", "library", f"Split “{c['title']}” into " + ", ".join(f"“{x['title']}” ({fmt_h(x['audio_seconds'] / (c['speed'] or 1))})" for x in out)
+                    + ": audio reused, mastering now", chapter_id=cid)
+        workers.poke()
+        return {"chapters": out}
+
     @app.post("/api/books/{bid}/merge", status_code=201)
     def merge_chapters(bid: str, body: MergeIn):
         """Join chapters into one (one long video). Finished audio is reused, so nothing is generated again."""
@@ -603,7 +676,7 @@ def create_app(store: Store, engine: Engine, password: Optional[str]) -> FastAPI
             t = r["text"].strip()
             if not t.lower().startswith(r["title"].lower()[:20]):
                 t = f"{r['title']}\n\n{t}"  # every part announces its chapter
-            markers.append({"title": r["title"], "char": off, "start": 0.0})
+            markers.append({"title": r["title"], "char": off, "start": 0.0, "id": r["id"]})  # id: which chapter it came from
             texts.append(t); off += len(t) + 2
         text = "\n\n".join(texts)
         cid, now = new_id(), time.time()
@@ -611,7 +684,7 @@ def create_app(store: Store, engine: Engine, password: Optional[str]) -> FastAPI
                    temperature, chunk_chars, speed, status, created_at, updated_at, markers, clean_status)
                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (cid, bid, first["position"] - 0.5, title, "", text, first["speaker"], first["language"], b["instruct"],
-                 b["temperature"], first["chunk_chars"], first["speed"], "draft", now, now, json.dumps(markers),
+                 b["temperature"], first["chunk_chars"], float(store.get_setting("narration_speed")), "draft", now, now, json.dumps(markers),
                  "done" if any(r["clean_status"] == "done" for r in rows) else "none"))
         fill_merged(cid, rows, markers)
         # renumber positions so the merged chapter sits where the first one was
@@ -628,6 +701,26 @@ def create_app(store: Store, engine: Engine, password: Optional[str]) -> FastAPI
                     + (" (audio reused, mastering now)" if reuse else " (finished audio reused; only the missing parts are generated)"), chapter_id=cid)
         workers.poke()
         return pub_chapter(chapter_or_404(cid))
+
+    @app.post("/api/books/{bid}/delete-chapters")
+    def delete_chapters(bid: str, body: DeleteIn):
+        """Delete many chapters at once (audio, video and files). The one being generated right now is skipped.
+        Videos already on YouTube stay there. Merged chapters keep their audio: it is hard-linked, not shared."""
+        book_or_404(bid)
+        ids = list(dict.fromkeys(body.ids))
+        rows = store.q(f"SELECT id, title, status, book_id FROM chapters WHERE id IN ({','.join('?' * len(ids))})", tuple(ids))
+        gone, skipped = [], []
+        for r in rows:
+            if r["book_id"] != bid or r["status"] == "generating":
+                skipped.append(r["title"]); continue
+            store.q("DELETE FROM chapters WHERE id=?", (r["id"],))
+            shutil.rmtree(store.dir / "chapters" / r["id"], ignore_errors=True)
+            gone.append(r["title"])
+        if gone:
+            store.bump()
+            store.event("warn", "library", f"Deleted {len(gone)} chapter(s)" + (f", skipped {len(skipped)} (generating)" if skipped else ""),
+                        book_id=bid)
+        return {"deleted": len(gone), "skipped": skipped}
 
     @app.post("/api/chapters/{cid}/youtube/suggest")
     def yt_suggest(cid: str, recap: bool = False):
@@ -964,10 +1057,26 @@ def create_app(store: Store, engine: Engine, password: Optional[str]) -> FastAPI
         name = re.sub(r"[^\w\- .]", "_", c["title"]).strip() or cid
         return FileResponse(p, media_type="video/mp4", filename=f"{name}.mp4" if download else None)
 
+    def on_youtube(c: dict) -> bool:
+        """Uploaded and still there (a video YouTube deleted or rejected can simply be uploaded again)."""
+        if not c["yt_video_id"]:
+            return False
+        try:
+            return (json.loads(c["yt_live"]) if isinstance(c["yt_live"], str) else (c["yt_live"] or {})).get("state") != "deleted"
+        except (TypeError, ValueError):
+            return True
+
+    def too_long(c: dict) -> Optional[float]:
+        """Hours, when the video would pass YouTube's 12-hour limit (YouTube deletes such uploads right away)."""
+        secs = c["master_seconds"] if c["status"] == "done" and c["master_seconds"] else estimate_seconds(c["text"]) / max(0.5, c["speed"])
+        return secs / 3600 if secs > YT_MAX_SECONDS else None
+
     def queue_upload(c: dict, body: UploadIn, publish_at: Optional[str] = None):
         """Generate (if needed) -> master -> render -> upload, with the chosen visibility and playlist."""
         cid = c["id"]
-        if c["yt_video_id"] and not body.again:
+        if (h := too_long(c)):
+            raise HTTPException(400, f"“{c['title']}” is {h:.1f} h long; YouTube's limit is 12 h. Split it in half first (… menu → Split in half)")
+        if on_youtube(c) and not body.again:
             raise HTTPException(409, f"“{c['title']}” is already on YouTube (youtu.be/{c['yt_video_id']}); confirm to upload a second copy")
         if not c["text"].strip():
             raise HTTPException(400, f"“{c['title']}” has no text")
@@ -1021,8 +1130,8 @@ def create_app(store: Store, engine: Engine, password: Optional[str]) -> FastAPI
         start = None
         if body.publish_at:
             start = datetime.fromisoformat(body.publish_at.replace("Z", "+00:00"))
-        skipped = [c["title"] for c in rows if c["yt_video_id"]]
-        rows = [c for c in rows if not c["yt_video_id"]]
+        skipped = [c["title"] for c in rows if on_youtube(c)]
+        rows = [c for c in rows if not on_youtube(c)]
         for n, c in enumerate(rows):
             when = (start + timedelta(hours=body.every_hours * n)).astimezone(timezone.utc).isoformat().replace("+00:00", "Z") if start else ""
             queue_upload(c, UploadIn(privacy=body.privacy, playlist=body.playlist, ai_meta=body.ai_meta), publish_at=when)
@@ -1109,13 +1218,34 @@ def create_app(store: Store, engine: Engine, password: Optional[str]) -> FastAPI
     # ------------------------------------------------------ settings
     @app.get("/api/settings")
     def get_settings():
-        return {k: store.get_setting(k) for k in ("stream_threshold", "loudness_target", "voice_tone", "video_encoder", "auto_cleanup", "yt_auto_meta")}
+        return {k: store.get_setting(k) for k in ("stream_threshold", "loudness_target", "voice_tone", "narration_speed",
+                                                  "video_encoder", "auto_cleanup", "yt_auto_meta")}
 
     @app.patch("/api/settings")
     def patch_settings(body: SettingsIn):
-        for k, v in body.model_dump(exclude_none=True).items():
+        f = body.model_dump(exclude_none=True)
+        old_speed = float(store.get_setting("narration_speed"))
+        for k, v in f.items():
             store.set_setting(k, v)
+        if "narration_speed" in f and abs(f["narration_speed"] - old_speed) > 1e-6:
+            apply_speed(old_speed, f["narration_speed"])
         return get_settings()
+
+    def apply_speed(old: float, new: float):
+        """New default tempo for every chapter still on the old default and not on YouTube yet.
+        Only a remaster is needed (tempo is applied when mastering), never a regeneration."""
+        rows = store.q("SELECT id, status, master_status, video_status FROM chapters "
+                       "WHERE abs(speed-?)<1e-6 AND yt_video_id IS NULL", (old,))
+        remaster = 0
+        for r in rows:
+            f = {"speed": new}
+            if r["status"] == "done" and r["master_status"] != "running":
+                f["master_status"] = "pending"; remaster += 1
+                if r["video_status"] == "done":
+                    f.update(video_status="queued", video_progress=0, video_error=None)
+            store.update("chapters", r["id"], **f)
+        store.event("info", "master", f"Narration speed {new:g}× for {len(rows)} chapter(s); remastering {remaster}")
+        workers.poke()
 
     # ------------------------------------------------------- youtube
     def redirect_uri(request: Request) -> str:

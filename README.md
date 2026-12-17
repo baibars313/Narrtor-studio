@@ -108,8 +108,8 @@ That's about 16 Python-driven forward passes per frame, each with its own kernel
 | 1 | **One CUDA graph per audio frame.** The 15 code-predictor steps, the talker step and the sampling are captured once and replayed as a single launch. | Removes ~16 rounds of Python and launch overhead per frame |
 | 2 | **Static, pre-allocated KV caches** for talker and code predictor | No allocation or resizing during generation; required for graph replay |
 | 3 | **Sampling on the GPU** (temperature, top-k, top-p, repetition penalty via an exponential race instead of `multinomial`) | No CPU sync per token |
-| 4 | **Batches of 6–8 sentences**, sorted by length, fixed batch shape | The GPU is kept full; one graph capture per job is reused for every batch |
-| 5 | **Per-sentence frame caps** | A sentence that never stops is cut at 1.6× its expected length and re-sampled alone, instead of holding the whole batch |
+| 4 | **Continuous stream of sentences** (`stream_talker.py`): about 45 GPU slots on an 8 GB card, each with its own cache position. A slot whose sentence ends is refilled at once with the next sentence, across chapter boundaries. | One frame costs almost the same for 8 or 45 sentences, and no slot waits for the longest sentence of a batch. With fixed batches, 44% of all computed frames were thrown away. |
+| 5 | **Per-sentence frame caps** | A sentence that never stops is cut at 1.6× its expected length and re-sampled, without holding anything else up |
 | 6 | **Separate workers** for GPU, AI cleanup, mastering/video and uploads | The GPU never waits for ffmpeg, the network or YouTube |
 | 7 | **Fast post-processing**: one-pass de-esser, numpy loudness, parallel MP3 chunks, loop-copied video | Minutes of post-processing instead of hours |
 
@@ -131,7 +131,7 @@ Quality was checked too: with the same settings, the fast engine and the stock p
 
 | | Minimum | Notes |
 |---|---|---|
-| GPU | NVIDIA, **8 GB VRAM** (6 GB works with batch size 4) | CUDA-capable driver. CPU-only is not supported. |
+| GPU | NVIDIA, **8 GB VRAM** | CUDA-capable driver. CPU-only is not supported. With less free VRAM the Studio uses fewer slots (slower, same audio). |
 | OS | Linux (Ubuntu 22.04+) | Windows via WSL2 should work but is untested. |
 | Python | 3.12 | |
 | Node.js | 20+ | Only to build the web app; not needed with Docker. |
@@ -185,7 +185,7 @@ Open **http://127.0.0.1:8010**.
 
 ```bash
 ./studio/run.sh                  # same server in the foreground
-./studio/run.sh --batch-size 4   # less GPU memory
+STUDIO_SLOTS=24 ./studio/run.sh  # leave GPU memory for other apps
 ./studio/run.sh --dev            # hot-reloading UI on http://localhost:5173 (proxies /api)
 ```
 
@@ -210,7 +210,9 @@ All settings are environment variables, read from `studio/.env` by `run.sh`, `st
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `STUDIO_BATCH_SIZE` | `8` | Sentences generated together. 8 = fastest (~7.6 GB peak), 6 leaves ~1 GB headroom, 4 for 6 GB cards. Halves automatically on out-of-memory. |
+| `STUDIO_SLOTS` | what fits | Cap on the sentences spoken at once. By default the Studio uses as many slots as fit in the free VRAM (about 45 on an 8 GB card) and drops by a quarter on out-of-memory. Set e.g. `32` to leave memory for other apps. |
+| `STUDIO_STREAM` | `1` | `0` switches back to the older fixed batches (about 4× slower). |
+| `STUDIO_BATCH_SIZE` | `8` | Only with `STUDIO_STREAM=0`: sentences per batch. 8 = fastest, 6 leaves ~1 GB headroom, 4 for 6 GB cards. |
 | `STUDIO_PORT` / `STUDIO_HOST` | `8010` / `127.0.0.1` | Where the web app listens. Use `0.0.0.0` only together with a password. |
 | `STUDIO_PASSWORD` | – | Require a login. |
 | `STUDIO_PUBLIC_URL` | `http://localhost:8010` | Base URL for the YouTube OAuth redirect. |
@@ -326,8 +328,9 @@ The fast engine was also checked against the stock library path with the same se
 | What | How | Measured |
 |---|---|---|
 | **Decode loop** (`fast_talker.py`) | Replaces the model's per-frame `generate()`: static pre-allocated KV caches for talker and code predictor, the whole frame (15 sub-codes + talker step + sampling) captured as **one CUDA graph** and replayed. On-GPU sampling via an exponential race (no `multinomial`). Patches the loaded instance only; library files are unchanged. | ~3× faster than the stock path on the same batch (7 s vs 20 s); ~6–7× realtime on an RTX 4060 Laptop 8 GB at batch 6 |
-| **Batching** | Sentences sorted by length and generated in fixed-size batches (graph reuse); one frame budget per job, so a single graph capture. Out-of-memory halves the batch for that job only; the size is restored when memory is free. | |
-| **Per-sentence frame caps** | Each sentence stops at 1.6× its expected length, so one runaway take no longer holds the whole batch until the global limit. It is re-sampled on its own. | Removed ~15% waste per affected chapter |
+| **Continuous stream** (`stream_talker.py`) | Every GPU slot runs its own sentence with its own cache column, position, frame counter, frame cap and temperature. A slot that reaches end-of-speech is harvested and refilled in the same frame with the next sentence in reading order, whatever chapter it belongs to. Prompts are encoded a few at a time ahead of need. Audio is decoded one sentence per call (fastest, and it frees the memory that used to limit the batch size). The text-embedding table lives in system RAM (a pure lookup), which makes room for ~7 more slots. Each finished take is checked, trimmed and saved on a CPU thread. | **SPEED_ROW** |
+| **Same maths as the batch loop** | Fed the same codes, the stream loop's logits differ from the batch loop's by exactly as much as the batch loop differs from itself when its batch make-up changes (bf16 rounding; no drift over a sentence). Whisper word errors, voiced share, loudness and pace are the same on 120 sentences generated both ways. | |
+| **Per-sentence frame caps** | Each sentence stops at 1.6× its expected length and is re-sampled once, so a runaway take costs one slot for a few seconds. | |
 | **Mastering** | Loudness measured in numpy (BS.1770 K-weighting, no 192 kHz resampling). The de-esser uses O(n) moving averages and runs **once**: the shaped audio is cached as 16-bit PCM, then FLAC and parallel MP3 chunks (cut at silent segment boundaries) are encoded side by side and joined without re-encoding. | 7.4 h of audio mastered in **85 s** (was 285 s) |
 | **Video** | The still frame is encoded once into a 5-minute loop clip with a keyframe every 300 frames, then looped with `-stream_loop` and copied; the MP3 track is copied, not re-encoded. | 6.5 h video in ~12 s, ~0.5 GB |
 | **Merging** | Finished segments are hard-linked into the merged chapter; only missing parts (e.g. short spoken titles) are generated. | 2393 of 2452 segments reused in a 39-chapter merge |
@@ -369,8 +372,9 @@ React + Vite + Tailwind (studio/web) ──HTTP / SSE──► FastAPI (studio/s
 |---|---|
 | `server.py` | API, models, single-instance lock, static web app |
 | `db.py` | SQLite store, migrations, default settings |
-| `engine.py` | Text → batched generation; OOM handling; sampling profile |
-| `fast_talker.py` | CUDA-graph decode loop |
+| `engine.py` | Text → continuous stream of sentences; slot planning for the free VRAM; OOM handling; sampling profile |
+| `fast_talker.py` | CUDA-graph decode loop (frame step, sampling, fixed-batch mode) |
+| `stream_talker.py` | Continuous batching on top of it: per-slot cache positions, harvest and refill |
 | `textsplit.py` | Sentence/paragraph chunking with natural pauses; length estimates |
 | `workers.py` | GPU queue, QC retakes, mastering, rendering, uploading, YouTube polling |
 | `media.py` | Segment writing, tail trim, de-esser, loudness, master, video, thumbnails, media checks |
@@ -408,8 +412,9 @@ The web app uses a JSON API you can script against. A selection:
 
 | Symptom | Fix |
 |---|---|
-| `CUDA out of memory` | Lower `STUDIO_BATCH_SIZE` (6 or 4). Close other GPU apps. Run only one Studio. |
-| ~5 GB VRAM used while idle | Intended: the model and the captured graph stay loaded so the next chapter starts instantly. `studio.sh stop` frees it. |
+| `CUDA out of memory` | The Studio already retries with a quarter fewer slots. If it keeps happening, set `STUDIO_SLOTS` lower (e.g. 32), close other GPU apps and run only one Studio. |
+| ~4 GB VRAM used while idle | Intended: the model stays loaded so the next chapter starts at once (the slot memory, ~2.7 GB, is only held while generating). `studio.sh stop` frees it. |
+| Generation suddenly ~1.6× slower on a laptop | Running on battery: the NVIDIA driver caps the GPU's power. Plug in. |
 | `SoX could not be found` in the log | Harmless warning from a dependency. `sudo apt install sox` silences it. |
 | "Already running" / port in use | `./studio/studio.sh status`, then `stop`. Another program on 8010: set `STUDIO_PORT`. |
 | YouTube uploads end up private | Your Google Cloud project hasn't passed the YouTube API audit yet. Switch them in YouTube Studio or apply for the audit. |

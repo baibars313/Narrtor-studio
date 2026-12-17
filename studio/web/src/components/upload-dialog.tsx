@@ -4,7 +4,7 @@ import { Link, useNavigate } from "react-router-dom";
 import { CalendarClock, Combine, Globe, Link2, ListVideo, Loader2, Lock, Sparkles, Video } from "lucide-react";
 import { toast } from "sonner";
 import { useQueryClient } from "@tanstack/react-query";
-import { api, useBook, useStatus, type Chapter } from "@/lib/api";
+import { api, onYouTube, useBook, useStatus, YT_MAX_SECONDS, type Chapter } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Input, Label } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -47,12 +47,16 @@ export function UploadDialog({ chapters, bookId, mode = "each", details, onClose
     return n.every(Boolean) ? `Chapters ${n[0]}–${n[n.length - 1]}` : "";
   });
   const [busy, setBusy] = useState(false);
-  const already = mode !== "merge" && chapters.length === 1 && !!chapters[0]?.yt_video_id;
+  const already = mode !== "merge" && chapters.length === 1 && onYouTube(chapters[0]);
   const [again, setAgain] = useState(false);
 
   const many = chapters.length > 1 && mode === "each";
   const notReady = chapters.filter(c => c.status !== "done");
   const total = chapters.reduce((a, c) => a + (c.status === "done" ? c.audio_seconds : c.estimated_seconds), 0);
+  // finished length after the tempo change: what YouTube will see (limit: 12 hours per video)
+  const finalLen = (c: Chapter) => c.status === "done" && c.master_seconds ? c.master_seconds : (c.status === "done" ? c.audio_seconds : c.estimated_seconds * c.speed) / (c.speed || 1);
+  const tooLong = mode === "merge" ? (chapters.reduce((a, c) => a + finalLen(c), 0) > YT_MAX_SECONDS ? [`this merge`] : [])
+    : chapters.filter(c => finalLen(c) > YT_MAX_SECONDS).map(c => `“${c.title}”`);
   const hasOwn = !!details && (details.title || details.description);
 
   const go = async () => {
@@ -95,6 +99,9 @@ export function UploadDialog({ chapters, bookId, mode = "each", details, onClose
         {!s?.youtube_connected && <div className="rounded-lg bg-warning/10 p-3 text-sm text-warning">YouTube is not connected. <Link to="/settings" className="underline" onClick={onClose}>Connect it in Settings</Link> first.</div>}
         {already && <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-warning/50 bg-warning/10 p-3 text-sm text-warning">
           <Switch checked={again} onCheckedChange={setAgain} /><span>This chapter is already on YouTube (<a className="underline" href={`https://youtu.be/${chapters[0].yt_video_id}`} target="_blank" rel="noreferrer">youtu.be/{chapters[0].yt_video_id}</a>). Upload a second copy anyway?</span></label>}
+        {tooLong.length > 0 && <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
+          {tooLong.join(", ")} {tooLong.length === 1 ? "is" : "are"} over YouTube’s 12-hour limit, and YouTube deletes such uploads right away.
+          {mode === "merge" ? " Select fewer chapters." : " Use … → Split in half on the chapter first."}</div>}
         {mode === "merge" && <Label>Episode title<Input value={mergeTitle} onChange={e => setMergeTitle(e.target.value)} placeholder="Chapters 285–288" /></Label>}
 
         <div className="space-y-1.5">
@@ -137,7 +144,7 @@ export function UploadDialog({ chapters, bookId, mode = "each", details, onClose
 
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>Cancel</Button>
-          <Button disabled={busy || !s?.youtube_connected || (mode === "merge" && chapters.length < 2) || (already && !again)} onClick={go}>
+          <Button disabled={busy || !s?.youtube_connected || (mode === "merge" && chapters.length < 2) || (already && !again) || tooLong.length > 0} onClick={go}>
             {busy ? <Loader2 className="animate-spin" /> : mode === "merge" ? <Combine /> : <Youtube />}
             {mode === "merge" ? "Merge & upload" : many ? `Upload ${chapters.length}` : "Upload"}
           </Button>

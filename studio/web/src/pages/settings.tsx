@@ -20,7 +20,7 @@ export default function SettingsPage() {
   const qc = useQueryClient();
   const [params, setParams] = useSearchParams();
   const [client, setClient] = useState({ client_id: "", client_secret: "", json_blob: "" });
-  const [gen, setGen] = useState<any>({ stream_threshold: 60, loudness_target: -16, voice_tone: 1, video_encoder: "libx264", auto_cleanup: true });
+  const [gen, setGen] = useState<any>({ stream_threshold: 60, loudness_target: -16, voice_tone: 1, narration_speed: 1.25, video_encoder: "libx264", auto_cleanup: true });
   const setAuto = useAction((on: boolean) => api("/api/settings", { method: "PATCH", json: { auto_cleanup: on } }), (r: any) => r.auto_cleanup ? "AI cleanup on" : "AI cleanup off");
   useEffect(() => { if (st) setGen(st as any); }, [st]);
   useEffect(() => {
@@ -84,6 +84,9 @@ export default function SettingsPage() {
               options={[{ value: "-14", label: "-14 LUFS (YouTube/streaming loud)" }, { value: "-16", label: "-16 LUFS (podcast/spoken word, recommended)" }, { value: "-18", label: "-18 LUFS (audiobook, quieter)" }, { value: "-19", label: "-19 LUFS (ACX-style)" }]} /></Label>
             <Label>Voice tone (takes the sharp, hissy edge off S/T sounds)<Select value={String(gen.voice_tone ?? 1)} onValueChange={v => setGen({ ...gen, voice_tone: +v })}
               options={[{ value: "0", label: "Raw model output" }, { value: "1", label: "Soft (recommended)" }, { value: "1.5", label: "Extra soft / warm" }]} /></Label>
+            <Label>Narration speed (pitch kept; applied when mastering, no regeneration)<Select value={String(gen.narration_speed ?? 1.25)} onValueChange={v => setGen({ ...gen, narration_speed: +v })}
+              options={[{ value: "1", label: "1.0× (model pace, ~143 words/min)" }, { value: "1.1", label: "1.1× (~157 words/min)" }, { value: "1.15", label: "1.15× (~164 words/min)" }, { value: "1.2", label: "1.2× (~172 words/min)" }, { value: "1.25", label: "1.25× (~179 words/min, recommended)" }, { value: "1.3", label: "1.3× (~186 words/min)" }]} /></Label>
+            <p className="-mt-2 text-xs text-muted-foreground">Changing it updates every chapter still on the old speed that isn’t on YouTube yet, and remasters the finished ones.</p>
             <Label>Video encoder<Select value={gen.video_encoder} onValueChange={v => setGen({ ...gen, video_encoder: v as any })}
               options={[{ value: "libx264", label: "CPU x264 (best compatibility)" }, { value: "h264_nvenc", label: "NVIDIA NVENC (faster waveform videos)" }]} /></Label>
             <div className="flex flex-wrap gap-2">
@@ -122,7 +125,7 @@ export default function SettingsPage() {
           <CardContent className="grid gap-3 text-sm sm:grid-cols-2 lg:grid-cols-4">
             <Info k="Model" v={status?.engine === "ready" ? "Qwen3-TTS 1.7B CustomVoice" : status?.engine} />
             <Info k="Fast engine" v={status?.fast ? "on (CUDA graphs + static KV cache)" : "off"} />
-            <Info k="Batch size" v={status?.batch_size} />
+            <Info k={status?.stream ? "GPU slots (sentences at once)" : "Batch size"} v={status?.batch_size} />
             <Info k="GPU" v={status?.gpu ? `${status.gpu.name} · ${status.gpu.used_gb}/${status.gpu.total_gb} GB` : "–"} />
           </CardContent>
         </Card>
